@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.1.8 — 2026-12-18
+
+- Security: images are built with Go 1.26.12, which fixes five standard-library CVEs
+  in the 1.1.7 binaries (Go 1.26.11): CVE-2026-97044 (IDNA hostname conversion CPU),
+  CVE-2026-97047 (ReverseProxy trailers CPU), CVE-2026-97048 (media type parsing
+  allocations), CVE-2026-97049 (`mime/multipart` Content-Disposition memory pinning) and
+  CVE-2026-97053 (HTTP/2 connection pooled under the target authority behind an HTTPS
+  proxy). Clears the 10 findings Artifact Hub reported for 1.1.7. No code changes.
+
 ## 1.1.7 — 2026-11-13
 
 - UI: fold state is kept in the browser. Clusters, namespaces and workloads the user
