@@ -25,6 +25,39 @@ func body(key, file string, s, e int64, lines ...string) string {
 }
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
+func TestQueryNonASCIICaseAfterSeal(t *testing.T) {
+	dir := t.TempDir()
+	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
+	st, err := Open(Config{Dir: dir, TargetBytes: 1 << 20}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	key := "payments/api-1/uid-1/app"
+	if _, err := st.Ingest("prod", "node-a", strings.NewReader(body(key, "f1", 0, 100, "Über CAFÉ", "plain line"))); err != nil {
+		t.Fatal(err)
+	}
+	check := func(term string, want int) {
+		res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, 1<<62, query.Compile(term), 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Lines) != want {
+			t.Fatalf("query %q: lines=%d skipped=%d chunks=%d %+v", term, len(res.Lines), res.Skipped, res.Chunks, res.Lines)
+		}
+	}
+	check("über", 1)
+	st.mu.Lock()
+	st.flushAll()
+	for _, oc := range st.open {
+		st.seal(oc)
+	}
+	st.mu.Unlock()
+	check("über", 1)
+	check("café", 1)
+	check("überall", 0)
+}
+
 func TestIngestDedupQueryRecover(t *testing.T) {
 	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))

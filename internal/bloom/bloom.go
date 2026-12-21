@@ -2,6 +2,10 @@
 // during search. It is sound for the substring semantics of the query grammar:
 // if `term` occurs as a substring of any token in the chunk, every trigram of the
 // term's tokens is present, so a negative answer is never wrong.
+//
+// The filter folds ASCII case only. Terms that contain non-ASCII bytes are left
+// undecided, so chunks sealed with the ASCII-only filter stay sound; query.Filter
+// does the Unicode-aware match.
 package bloom
 
 import (
@@ -85,7 +89,13 @@ func (f *Filter) Add(msg []byte) {
 
 // MayContain reports whether term could occur as a substring of a token sequence.
 // Terms with no token of length >= 3 always return true (cannot be decided).
+// Terms with non-ASCII bytes also return true because the filter folds ASCII only.
 func (f *Filter) MayContain(term string) bool {
+	for i := 0; i < len(term); i++ {
+		if term[i] >= 0x80 {
+			return true
+		}
+	}
 	var a, b byte
 	run := 0
 	decided := false

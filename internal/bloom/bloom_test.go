@@ -22,3 +22,13 @@ func TestBloom(t *testing.T) {
 		t.Fatal("roundtrip", err)
 	}
 }
+
+func TestBloomNonASCIITermsAreUndecided(t *testing.T) {
+	f := New()
+	f.Add([]byte("Über CAFÉ"))
+	for _, term := range []string{"über", "Über", "café", "CAFÉ", "über café"} {
+		if !f.MayContain(term) {
+			t.Errorf("false negative for %q", term)
+		}
+	}
+}
