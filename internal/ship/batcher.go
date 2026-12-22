@@ -61,11 +61,15 @@ type section struct {
 	pendN   int
 	pendEnd int64
 	pendAt  time.Time // when the last line joined the group
-	// rate limit
+	ended   bool
+}
+
+// fileRate is the per-container-file token bucket; it outlives the per-batch section.
+type fileRate struct {
 	tokens  float64
 	last    time.Time
 	dropped int
-	ended   bool
+	dropAt  int64 // timestamp of the last dropped line, used for a flush-emitted marker
 }
 
 // Batcher groups records per stream and emits batches on a channel.
@@ -74,6 +78,7 @@ type Batcher struct {
 	out     chan *Batch
 	mu      sync.Mutex
 	secs    map[string]*section // by positions key (file identity)
+	rates   map[string]*fileRate
 	order   []string
 	bytes   int
 	lines   int
@@ -104,7 +109,7 @@ func NewBatcher(cfg BatcherConfig, inflight int) *Batcher {
 	if inflight <= 0 {
 		inflight = 4
 	}
-	b := &Batcher{cfg: cfg, out: make(chan *Batch, inflight), secs: map[string]*section{}}
+	b := &Batcher{cfg: cfg, out: make(chan *Batch, inflight), secs: map[string]*section{}, rates: map[string]*fileRate{}}
 	if cfg.Multiline && cfg.StartPattern != "" {
 		b.re, _ = regexp.Compile(cfg.StartPattern)
 	}
@@ -136,29 +141,35 @@ func (b *Batcher) Record(r tail.Record) {
 	b.mu.Lock()
 	s := b.secs[r.Key]
 	if s == nil {
-		s = &section{meta: r.Meta, file: r.Key, start: r.StartOff, tokens: b.cfg.LinesPerSec, last: time.Now()}
+		s = &section{meta: r.Meta, file: r.Key, start: r.StartOff}
 		b.secs[r.Key] = s
 		b.order = append(b.order, r.Key)
 	}
 	// rate limit (token bucket per container file)
 	if b.cfg.LinesPerSec > 0 {
 		now := time.Now()
-		s.tokens += now.Sub(s.last).Seconds() * b.cfg.LinesPerSec
-		if s.tokens > b.cfg.LinesPerSec {
-			s.tokens = b.cfg.LinesPerSec
+		fr := b.rates[r.Key]
+		if fr == nil {
+			fr = &fileRate{tokens: b.cfg.LinesPerSec, last: now}
+			b.rates[r.Key] = fr
 		}
-		s.last = now
-		if s.tokens < 1 {
-			s.dropped++
+		fr.tokens += now.Sub(fr.last).Seconds() * b.cfg.LinesPerSec
+		if fr.tokens > b.cfg.LinesPerSec {
+			fr.tokens = b.cfg.LinesPerSec
+		}
+		fr.last = now
+		if fr.tokens < 1 {
+			fr.dropped++
+			fr.dropAt = r.Time.UnixNano()
 			b.Dropped.Add(1)
 			s.end = r.EndOff
 			b.mu.Unlock()
 			return
 		}
-		s.tokens--
-		if s.dropped > 0 {
-			b.add(s, entry{t: r.Time.UnixNano(), stderr: true, msg: []byte("p10logs: dropped " + itoa(s.dropped) + " lines (rate limit)")}, r.EndOff)
-			s.dropped = 0
+		fr.tokens--
+		if fr.dropped > 0 {
+			b.add(s, entry{t: r.Time.UnixNano(), stderr: true, msg: []byte("p10logs: dropped " + itoa(fr.dropped) + " lines (rate limit)")}, r.EndOff)
+			fr.dropped = 0
 		}
 	}
 	msg := r.Msg
@@ -227,6 +238,20 @@ func (b *Batcher) flush(withPending, final bool) {
 			}
 		}
 	}
+	// A flush can land while a burst is being dropped; emit the inline marker here
+	// unless a multiline group is still pending and its offsets would be reordered.
+	for _, k := range b.order {
+		s := b.secs[k]
+		fr := b.rates[k]
+		if fr == nil || fr.dropped == 0 {
+			continue
+		}
+		if s.pend != nil && !s.ended {
+			continue
+		}
+		b.add(s, entry{t: fr.dropAt, stderr: true, msg: []byte("p10logs: dropped " + itoa(fr.dropped) + " lines (rate limit)")}, s.end)
+		fr.dropped = 0
+	}
 	if b.lines == 0 && !anyEnded(b.secs) {
 		b.mu.Unlock()
 		return
@@ -261,7 +286,7 @@ func (b *Batcher) flush(withPending, final bool) {
 		bt.Acks = append(bt.Acks, Ack{Key: s.file, EndOff: s.end})
 		if s.pend != nil && !s.ended {
 			// carry the multiline group over; the next section starts after what we sent
-			ns := &section{meta: s.meta, file: s.file, start: s.end, pend: s.pend, pendN: s.pendN, pendEnd: s.pendEnd, pendAt: s.pendAt, tokens: s.tokens, last: s.last}
+			ns := &section{meta: s.meta, file: s.file, start: s.end, pend: s.pend, pendN: s.pendN, pendEnd: s.pendEnd, pendAt: s.pendAt}
 			next[k] = ns
 			order = append(order, k)
 		}
@@ -270,10 +295,24 @@ func (b *Batcher) flush(withPending, final bool) {
 	b.order = order
 	b.bytes = 0
 	b.lines = 0
+	b.pruneRates(time.Now())
 	bt.Raw = nd.Len()
 	bt.Body = b.enc.EncodeAll(nd.Bytes(), nil)
 	b.mu.Unlock()
 	b.out <- bt // blocks when the shipper is behind → tailers block in Record → backpressure
+}
+
+// pruneRates drops buckets that have fully refilled (capacity == rate, so one
+// second) and carry no pending drop marker.
+func (b *Batcher) pruneRates(now time.Time) {
+	if b.cfg.LinesPerSec <= 0 {
+		return
+	}
+	for k, fr := range b.rates {
+		if fr.dropped == 0 && now.Sub(fr.last) >= time.Second {
+			delete(b.rates, k)
+		}
+	}
 }
 
 func anyEnded(m map[string]*section) bool {
