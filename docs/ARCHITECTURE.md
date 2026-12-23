@@ -318,15 +318,23 @@ GET /api/v1/query?cluster=prod-eu&namespace=payments&pod=api-*&container=app
 2. Select chunks whose `[min_ts, max_ts]` intersects `[start, end]`.
 3. If `q` has positive literal terms, drop chunks whose trigram bloom says "absent"
    (reported as `skipped_chunks`).
-4. Open remaining chunks newest-first, use the frame table to seek, decompress frame,
-   apply filter (`term`, `!term`, `"phrase"`, `/regex/`, `key=value` for JSON lines),
-   emit until `limit`. Return an opaque `cursor` for the next page.
-5. Hard stops: `query.maxScanBytes` (uncompressed bytes decoded) and `query.timeout`.
-   The response tells the UI it was truncated so it can narrow the range.
+4. Read the frames of the remaining chunks newest-first **across streams** (a heap keyed
+   by each frame's `max_ts`; a chunk is opened when its newest frame comes up), apply the
+   filter (`term`, `!term`, `"phrase"`, `/regex/`, `key=value` for JSON lines), and stop
+   once `limit` lines are held and every remaining frame is older than them.
+5. Limits: `query.maxScanBytes` (uncompressed bytes decoded) and `query.timeout`. Because
+   frames are read in time order, a query that hits one knows the instant down to which it
+   has seen everything. It returns the lines newer than that instant, `truncated`, and the
+   instant as `next`, even when it found no line, so the search goes on from there.
+   A page always gets past its own `end` before `maxScanBytes` stops it (at most about one
+   frame per stream more), so following `next` always ends. The timeout has no such
+   exception: a page that times out earlier has `truncated` and no `next`.
+6. A page merged from several hubs ends at the latest `next` of the hubs that were
+   truncated; the other hubs' older lines come with the next page.
 
 Cost model: a query over one pod for the last hour typically touches 1–3 chunks; a
 cluster-wide `error` search over 24 h touches every chunk not excluded by bloom, which
-is why bloom filters exist and why `maxScanBytes` is a hard limit.
+is why bloom filters exist and why `maxScanBytes` ends the page.
 
 ### 3.6 Live tail
 

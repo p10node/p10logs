@@ -8,6 +8,7 @@ package store
 
 import (
 	"bufio"
+	"container/heap"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -820,9 +822,13 @@ type Result struct {
 	Chunks    int    `json:"chunks"`
 	Scanned   int64  `json:"scanned_bytes"`
 	Millis    int64  `json:"ms"`
-	Truncated bool   `json:"truncated"`
+	Truncated bool   `json:"truncated"`      // the range was not searched down to its start
 	Skipped   int    `json:"skipped_chunks"` // chunks excluded by bloom filter
-	Next      int64  `json:"next,omitempty"` // pass as end for the next (older) page
+	// Next is the end of the next (older) page: every match newer than it is in this page
+	// or an earlier one. It can be set without any line, when the scan limit came first.
+	// Truncated without Next means that not even the newest instant could be searched
+	// before the timeout, so there is nothing to continue from.
+	Next int64 `json:"next,omitempty"`
 }
 
 type cand struct {
@@ -835,9 +841,45 @@ type cand struct {
 	bloom   *bloom.Filter // open chunks: snapshot; sealed: loaded from footer
 	mem     []chunk.Entry // memtable snapshot (newest data, not yet in a chunk)
 	restart int
+	fh      *os.File // open while frames of the chunk are queued
+	queued  int
+}
+
+// scanUnit is one step of a query: a memtable, a chunk whose frames are not queued yet, or
+// one frame.
+type scanUnit struct {
+	top   int64 // newest timestamp it can still contribute
+	seq   int   // breaks ties, so the order does not depend on the heap
+	c     *cand
+	frame int // index in c.frames, -1 for a memtable or a whole chunk
+}
+
+// scanQueue is a heap of units, newest first. Whatever is left in it is no newer than its
+// first unit, so everything after that instant has been searched.
+type scanQueue []scanUnit
+
+func (q scanQueue) Len() int { return len(q) }
+func (q scanQueue) Less(i, j int) bool {
+	if q[i].top != q[j].top {
+		return q[i].top > q[j].top
+	}
+	return q[i].seq < q[j].seq
+}
+func (q scanQueue) Swap(i, j int) { q[i], q[j] = q[j], q[i] }
+func (q *scanQueue) Push(x any)   { *q = append(*q, x.(scanUnit)) }
+func (q *scanQueue) Pop() any {
+	old := *q
+	u := old[len(old)-1]
+	*q = old[:len(old)-1]
+	return u
 }
 
 // Query returns up to limit lines in [start,end], newest first.
+//
+// Frames are read in time order across streams, so a query that hits MaxScanBytes or the
+// timeout knows the instant down to which it is complete and returns it as Next. The scan
+// limit waits until that instant is older than end: otherwise the next page would start
+// where this one did.
 func (s *Store) Query(ctx context.Context, sel index.Selector, start, end int64, f *query.Filter, limit int) (Result, error) {
 	t0 := time.Now()
 	ctx, cancel := context.WithTimeout(ctx, s.cfg.QueryTimeout)
@@ -872,104 +914,138 @@ func (s *Store) Query(ctx context.Context, sel index.Selector, start, end int64,
 	}
 	s.mu.Unlock()
 	sort.Slice(cands, func(i, j int) bool { return cands[i].maxTS > cands[j].maxTS })
+	defer func() {
+		for i := range cands {
+			if cands[i].fh != nil {
+				cands[i].fh.Close()
+			}
+		}
+	}()
 
 	res := Result{Lines: []Line{}}
 	terms := f.Words()
-	var cutoff int64 = -1 << 62 // once we hold `limit` lines, chunks entirely older than this cannot help
-	for _, c := range cands {
-		if ctx.Err() != nil {
-			res.Truncated = true
+	queue := make(scanQueue, 0, len(cands))
+	seq := 0
+	push := func(c *cand, frame int, maxTS int64) {
+		heap.Push(&queue, scanUnit{top: min(maxTS, end), seq: seq, c: c, frame: frame})
+		seq++
+	}
+	for i := range cands {
+		push(&cands[i], -1, cands[i].maxTS)
+	}
+	scan := func(c *cand, e chunk.Entry, restart int) {
+		res.Scanned += int64(len(e.Msg)) + 13
+		if e.TS >= start && e.TS <= end && f.Match(e.Msg) {
+			res.Lines = append(res.Lines, Line{SID: c.sid, TS: e.TS, Stderr: e.Stderr, Msg: string(e.Msg), Restart: restart})
+		}
+	}
+	stopped := false            // by the scan limit or the timeout
+	var cutoff int64 = -1 << 62 // once we hold `limit` lines, units entirely older than this cannot help
+	for len(queue) > 0 {
+		u := queue[0]
+		if len(res.Lines) >= limit && u.top < cutoff {
 			break
 		}
-		if len(res.Lines) >= limit && c.maxTS < cutoff {
-			continue
-		}
-		if res.Scanned > s.cfg.MaxScanBytes {
-			res.Truncated = true
+		if ctx.Err() != nil || res.Scanned > s.cfg.MaxScanBytes && u.top < end {
+			stopped = true
 			break
 		}
-		if c.mem != nil { // memtable: small, newest, no bloom
-			for i := len(c.mem) - 1; i >= 0; i-- {
-				e := c.mem[i]
-				res.Scanned += int64(len(e.Msg)) + 13
-				if e.TS < start || e.TS > end || !f.Match(e.Msg) {
-					continue
-				}
-				res.Lines = append(res.Lines, Line{SID: c.sid, TS: e.TS, Stderr: e.Stderr, Msg: string(e.Msg), Restart: c.restart})
+		c := u.c
+		if c.mem == nil && u.frame < 0 {
+			err := s.openCand(ctx, c, len(terms) > 0)
+			if ctx.Err() != nil {
+				continue // maybe cut short: the chunk stays queued as not searched
 			}
-			if len(res.Lines) >= limit {
-				cutoff = kthNewest(res.Lines, limit)
-			}
-			continue
-		}
-		frames := c.frames
-		if !c.open {
-			lp, err := s.localPath(ctx, c.path)
+			heap.Pop(&queue)
 			if err != nil {
 				s.Log.Warn("query: chunk unavailable", "path", c.path, "err", err)
 				continue
 			}
-			c.path = lp
-			ft, err := chunk.ReadFooter(c.path)
-			if err != nil {
-				s.Log.Warn("query: bad chunk", "path", c.path, "err", err)
+			if c.bloom != nil && !mayContainAll(c.bloom, terms) {
+				res.Skipped++
 				continue
 			}
-			frames = ft.Frames
-			if ft.Bloom != "" && len(terms) > 0 {
-				c.bloom, _ = bloom.Unmarshal(ft.Bloom)
-			}
-		}
-		if c.bloom != nil && !mayContainAll(c.bloom, terms) {
-			res.Skipped++
-			continue
-		}
-		fh, err := os.Open(c.path)
-		if err != nil {
-			continue
-		}
-		res.Chunks++
-		for i := len(frames) - 1; i >= 0; i-- {
-			fr := frames[i]
-			if fr.MinTS > end || fr.MaxTS < start {
+			if c.fh, err = os.Open(c.path); err != nil {
+				s.Log.Warn("query: chunk unavailable", "path", c.path, "err", err)
 				continue
 			}
-			if len(res.Lines) >= limit && fr.MaxTS < cutoff {
-				continue
-			}
-			meta, err := chunk.ReadFrame(fh, fr, func(e chunk.Entry) bool {
-				res.Scanned += int64(len(e.Msg)) + 13
-				if e.TS < start || e.TS > end || !f.Match(e.Msg) {
-					return true
+			res.Chunks++
+			for i := len(c.frames) - 1; i >= 0; i-- {
+				if fr := c.frames[i]; fr.MinTS <= end && fr.MaxTS >= start {
+					push(c, i, fr.MaxTS)
+					c.queued++
 				}
-				res.Lines = append(res.Lines, Line{SID: c.sid, TS: e.TS, Stderr: e.Stderr, Msg: string(e.Msg)})
+			}
+			continue
+		}
+		heap.Pop(&queue)
+		if c.mem != nil { // memtable: small, newest, no bloom
+			for i := len(c.mem) - 1; i >= 0; i-- {
+				scan(c, c.mem[i], c.restart)
+			}
+		} else {
+			n := len(res.Lines)
+			meta, err := chunk.ReadFrame(c.fh, c.frames[u.frame], func(e chunk.Entry) bool {
+				scan(c, e, 0)
 				return true
 			})
 			if err != nil {
 				s.Log.Warn("query: bad frame", "path", c.path, "err", err)
-				break
 			}
 			if meta != nil {
-				for j := len(res.Lines) - 1; j >= 0 && res.Lines[j].Restart == 0 && res.Lines[j].SID == c.sid; j-- {
-					res.Lines[j].Restart = meta.Restart
+				for i := n; i < len(res.Lines); i++ {
+					res.Lines[i].Restart = meta.Restart
 				}
 			}
-			if len(res.Lines) >= limit {
-				cutoff = kthNewest(res.Lines, limit)
+			if c.queued--; c.queued == 0 {
+				c.fh.Close()
+				c.fh = nil
 			}
 		}
-		fh.Close()
+		if len(res.Lines) >= limit {
+			cutoff = kthNewest(res.Lines, limit)
+		}
+	}
+	res.Truncated = len(queue) > 0
+	if stopped && queue[0].top < end {
+		// Lines at or before this instant may have neighbors that were not read: leave them
+		// to the next page.
+		res.Next = queue[0].top
+		res.Lines = slices.DeleteFunc(res.Lines, func(l Line) bool { return l.TS <= res.Next })
 	}
 	sort.SliceStable(res.Lines, func(i, j int) bool { return res.Lines[i].TS > res.Lines[j].TS })
 	if len(res.Lines) > limit {
 		res.Lines = res.Lines[:limit]
 		res.Truncated = true
 	}
-	if len(res.Lines) > 0 {
-		res.Next = res.Lines[len(res.Lines)-1].TS - 1
+	if n := len(res.Lines); n > 0 && !stopped {
+		res.Next = res.Lines[n-1].TS - 1
 	}
 	res.Millis = time.Since(t0).Milliseconds()
 	return res, nil
+}
+
+// openCand makes a sealed chunk readable: it fetches the file if it is only in object
+// storage, and reads the frame table and, if asked, the bloom filter. An open chunk has
+// both already.
+func (s *Store) openCand(ctx context.Context, c *cand, withBloom bool) error {
+	if c.open {
+		return nil
+	}
+	lp, err := s.localPath(ctx, c.path)
+	if err != nil {
+		return err
+	}
+	c.path = lp
+	ft, err := chunk.ReadFooter(lp)
+	if err != nil {
+		return err
+	}
+	c.frames = ft.Frames
+	if withBloom && ft.Bloom != "" {
+		c.bloom, _ = bloom.Unmarshal(ft.Bloom)
+	}
+	return nil
 }
 
 func mayContainAll(b *bloom.Filter, terms []string) bool {

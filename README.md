@@ -315,7 +315,10 @@ Selectors (`cluster`, `namespace`, `pod`, `container`) accept exact values or gl
 (`api-*`); `uid` pins one pod instance; `sid` selects stream ids from `/streams`;
 `label=key:value` (repeatable) matches enrichment labels. Timestamps are RFC 3339, unix seconds/millis/nanos, `now`, or relative (`-15m`, `-6h`, `-7d`, `-2w`). Query
 responses report `chunks` read, `skipped_chunks` excluded by bloom filters,
-`scanned_bytes`, `ms`, `truncated`, and `next` for the older page.
+`scanned_bytes`, `ms`, `truncated`, and `next`: pass it as `end` for the older page. A
+search that reaches `hub.query.maxScanBytes` or the timeout returns `truncated` with the
+`next` to continue from, possibly with no lines yet. `next` is in nanoseconds: do not parse
+it into a double (JavaScript numbers), rounding can skip a line.
 
 Example:
 

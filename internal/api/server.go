@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -521,6 +522,9 @@ func (s *Server) federatedQuery(r *http.Request, limit int) (apiResult, error) {
 	add := func(res apiResult) {
 		mu.Lock()
 		defer mu.Unlock()
+		if res.Truncated { // complete only after res.Next, so the merged page is too
+			merged.Next = max(merged.Next, res.Next)
+		}
 		merged.Lines = append(merged.Lines, res.Lines...)
 		merged.Chunks += res.Chunks
 		merged.Scanned += res.Scanned
@@ -575,13 +579,15 @@ func (s *Server) federatedQuery(r *http.Request, limit int) (apiResult, error) {
 	if localErr != nil {
 		return apiResult{}, localErr
 	}
+	merged.Lines = slices.DeleteFunc(merged.Lines, func(l apiLine) bool { return l.T <= merged.Next })
 	sort.SliceStable(merged.Lines, func(i, j int) bool { return merged.Lines[i].T > merged.Lines[j].T })
-	if len(merged.Lines) > limit {
+	full := len(merged.Lines) > limit
+	if full {
 		merged.Lines = merged.Lines[:limit]
 		merged.Truncated = true
 	}
-	if len(merged.Lines) > 0 {
-		merged.Next = merged.Lines[len(merged.Lines)-1].T - 1
+	if n := len(merged.Lines); n > 0 && (full || !merged.Truncated) {
+		merged.Next = merged.Lines[n-1].T - 1
 	}
 	merged.Millis = time.Since(t0).Milliseconds()
 	return merged, nil
