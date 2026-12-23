@@ -100,6 +100,25 @@ func TestTailResumeFromCheckpoint(t *testing.T) {
 	}
 }
 
+// The agent's heartbeat and /status call Active and Lag from other goroutines, possibly
+// before Run has set itself up. Regression: Run created the tailer map without the lock
+// (only -race sees it).
+func TestDiscovererStatsWhileStarting(t *testing.T) {
+	dir := t.TempDir()
+	pos, _ := LoadPositions(filepath.Join(dir, "pos.json"))
+	for i := 0; i < 50; i++ {
+		d := &Discoverer{Dir: dir, Positions: pos, Sink: &memSink{}}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { defer close(done); d.Run(ctx) }()
+		if n, lag := d.Active(), d.Lag(); n != 0 || lag != 0 {
+			t.Errorf("nothing to tail: active=%d lag=%d", n, lag)
+		}
+		cancel()
+		<-done
+	}
+}
+
 // The tailer's own 2 s inode check must not stop reading the old inode when the path
 // already points at the new file: the runtime may still write to the old one until it
 // reopens. Regression: lines appended after the replacement were lost ~1 in 8 rotations.
