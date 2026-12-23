@@ -1008,7 +1008,7 @@ func (s *Store) Query(ctx context.Context, sel index.Selector, start, end int64,
 	}
 	res.Truncated = len(queue) > 0
 	if stopped && queue[0].top < end {
-		// Lines at or before this instant may have neighbours that were not read: leave them
+		// Lines at or before this instant may have neighbors that were not read: leave them
 		// to the next page.
 		res.Next = queue[0].top
 		res.Lines = slices.DeleteFunc(res.Lines, func(l Line) bool { return l.TS <= res.Next })
