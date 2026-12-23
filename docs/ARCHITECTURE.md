@@ -266,14 +266,13 @@ footer  = { v, cluster, key, restart, labels, wseq, last cursor, min_ts, max_ts,
   rebuilt from frames on recovery), so it is sound for the grammar's substring
   semantics: if `error` occurs anywhere inside a token, every trigram of `error` is in
   the filter. A query skips a chunk when any positive word/phrase term has a trigram
-  the filter lacks. Terms shorter than 3 token characters and regexes cannot be
-  decided and fall back to a scan. The filter folds ASCII case only, so trigrams that
-  touch a non-ASCII letter with a case variant (`ü`, `д`) or U+FFFD are left out of the
-  check, and a term made only of those falls back to a scan too. Scripts without case
-  (CJK, Thai, Arabic) are checked in full. A trigram with `i` or `k` also passes when the
-  chunk has it spelled with `İ` (U+0130) or the Kelvin sign (U+212A), which lowercase to
-  them. Cost: 64 KiB per chunk (~1.5 % of a 4 MiB chunk), ~1 % false positives at 50 k
-  distinct trigrams.
+  the filter lacks. Terms with no token of 3 bytes and regexes cannot be decided and
+  fall back to a scan. The filter folds ASCII case only, while a line matches on its
+  Unicode-lowercased text, so the query side tries every spelling the stored line may
+  have: for each window of 3 characters, each one as itself or as any character that
+  lowercases to it (`Ỗ` for `ỗ`, `İ` for `i`, the Kelvin sign for `k`). U+FFFD stands for
+  any invalid byte and is left out. Cost: 64 KiB per chunk (~1.5 % of a
+  4 MiB chunk), ~1 % false positives at 50 k distinct trigrams.
 - Readers validate CRCs frame by frame and truncate an `.open` chunk at the first bad
   frame; stream identity and cursors are inside every frame, so the index is always
   re-derivable (`--rebuild-index`).

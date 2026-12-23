@@ -34,6 +34,7 @@ func TestMayContainIsSound(t *testing.T) {
 	pieces := []string{
 		"i", "k", "I", "K", "s", "disk", "Kafka", "failed", "_", "7", " ", "-",
 		"\u0130", "\u0131", "\u212a", "\u017f", "\u1e9e", "ß", "ü", "Ü", "é", "É", "Σ", "ς", "σ", "Д", "д", "Ǆ", "ǅ",
+		"lỗi", "LỖI", "nối", "NỐI", "Đ", "đ", "ошибка", "ОШИБКА", "θ", "ϴ", "ω", "\u2126", "å", "\u212b",
 		"连接", "超时", "한", "ก", "ع", "\ufffd", "\xff", "\xc4", "\xe2\x84", "😀",
 	}
 	rng := rand.New(rand.NewSource(1))
@@ -58,6 +59,8 @@ func TestMayContainIsSound(t *testing.T) {
 		{"dİs\u212a full", "disk"},
 		{"istanbul", "İSTANBUL"},
 		{"Über CAFÉ", "über café"},
+		{"LỖI Kết Nối tới máy chủ", "lỗi kết nối"},
+		{"ОШИБКА соединения", "ошибка СОЕДИНЕНИЯ"},
 		{"bad \xffbyte", "\xffbyte"},
 	} {
 		check(c[0], c[1])
@@ -77,28 +80,33 @@ func TestMayContainIsSound(t *testing.T) {
 func TestMayContainStillSkips(t *testing.T) {
 	f := New()
 	f.Add([]byte("GET /v1/charges 502 upstream timeout"))
-	for _, q := range []string{"disk", "kafka", "failed", "istanbul", "连接超时", "한국어", "überall", "straße"} {
+	for _, q := range []string{
+		"disk", "kafka", "failed", "istanbul", "连接超时", "한국어", "überall", "straße",
+		"lỗi", "kết nối", "không", "ошибка", "σφάλμα", "błąd", "éé", "ỗ",
+	} {
 		if f.MayContain(q) {
 			t.Errorf("%q is not in the line but was not ruled out", q)
 		}
 	}
-	for _, q := range []string{"üb", "éé", "привет", "\ufffd\ufffd"} {
+	for _, q := range []string{"zz", "ü", "đ", "z é", "\ufffd\ufffd"} {
 		if !f.MayContain(q) {
 			t.Errorf("%q cannot be decided but was ruled out", q)
 		}
 	}
 }
 
-// MayContain relies on these two facts of Go's Unicode tables.
-func TestUnicodeCaseFacts(t *testing.T) {
-	toASCII := map[rune]rune{0x130: 'i', 0x212a: 'k'}
-	for r := rune(0x80); r <= unicode.MaxRune; r++ {
+// spellings relies on Go's Unicode tables: it must know every rune that lowercases to
+// another one.
+func TestEveryCasedRuneIsFound(t *testing.T) {
+	for r := rune(0); r <= unicode.MaxRune; r++ {
 		l := unicode.ToLower(r)
-		if l < 0x80 && toASCII[r] != l {
-			t.Errorf("%U lowercases to %q", r, l)
+		if l == r {
+			continue
 		}
-		if l != r && l >= 0x80 && !ambiguous(l) {
-			t.Errorf("%U is the lowercase of %U but has no case variant", l, r)
+		f := New()
+		f.Add([]byte("x" + string(r) + "y"))
+		if !f.MayContain("x" + string(l) + "y") {
+			t.Errorf("%U lowercases to %U but is not one of its spellings", r, l)
 		}
 	}
 }

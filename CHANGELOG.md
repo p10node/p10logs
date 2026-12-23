@@ -4,7 +4,8 @@
 
 - Fixed: search skipped chunks whose only matching lines spell the term in another
   non-ASCII case (`über` for `Über`, `istanbul` for `İstanbul`). The bloom filter check
-  now leaves out the trigrams it cannot decide; chunks already on disk are covered.
+  now tries every case spelling a stored line may have, so terms in any script still
+  skip the chunks that lack them; chunks already on disk are covered.
 
 ## 1.1.8 — 2026-12-18
 

@@ -34,7 +34,7 @@ func TestQueryNonASCIICaseAfterFlushAndSeal(t *testing.T) {
 	}
 	defer st.Close()
 	key := "payments/api-1/uid-1/app"
-	if _, err := st.Ingest("prod", "node-a", strings.NewReader(body(key, "f1", 0, 100, "Über CAFÉ", "İstanbul siparişi alındı", "İptal edildi", "300 \u212aelvin"))); err != nil {
+	if _, err := st.Ingest("prod", "node-a", strings.NewReader(body(key, "f1", 0, 100, "Über CAFÉ", "İstanbul siparişi alındı", "İptal edildi", "300 \u212aelvin", "LỖI Kết Nối"))); err != nil {
 		t.Fatal(err)
 	}
 	run := func(q string) Result {
@@ -48,12 +48,12 @@ func TestQueryNonASCIICaseAfterFlushAndSeal(t *testing.T) {
 	// both the flushed open chunk and the sealed one are read through their bloom filter
 	check := func(state string) {
 		t.Helper()
-		for _, q := range []string{"über", "café", "istanbul", "İstanbul", "iptal", "kelvin"} {
+		for _, q := range []string{"über", "café", "istanbul", "İstanbul", "iptal", "kelvin", "lỗi", `"kết nối"`} {
 			if res := run(q); len(res.Lines) != 1 || res.Chunks != 1 || res.Skipped != 0 {
 				t.Errorf("%s, %q: lines=%d chunks=%d skipped=%d", state, q, len(res.Lines), res.Chunks, res.Skipped)
 			}
 		}
-		for _, q := range []string{"überall", "连接超时", "disk"} {
+		for _, q := range []string{"überall", "连接超时", "disk", "không", "ошибка"} {
 			if res := run(q); len(res.Lines) != 0 || res.Chunks != 0 || res.Skipped != 1 {
 				t.Errorf("%s, %q: lines=%d chunks=%d skipped=%d", state, q, len(res.Lines), res.Chunks, res.Skipped)
 			}
