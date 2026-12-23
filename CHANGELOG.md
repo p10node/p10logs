@@ -6,6 +6,14 @@
   non-ASCII case (`über` for `Über`, `istanbul` for `İstanbul`). The bloom filter check
   now tries every case spelling a stored line may have, so terms in any script still
   skip the chunks that lack them; chunks already on disk are covered.
+- Fixed: a search that reached `query.maxScanBytes` or the timeout could not be continued
+  when it had found nothing yet, and otherwise silently left out matches between the
+  chunks it had read. Queries now read frames in time order across streams and `next` says
+  where the search stopped, also across federated hubs. The UI shows how far back it
+  searched and offers "Search older".
+- Fixed: the UI could lose or repeat the line at a page boundary, because it rounded the
+  nanosecond position of the next page; and an older page still loading when the filter
+  changed was added to the new results.
 
 ## 1.1.8 — 2026-12-18
 

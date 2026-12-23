@@ -2,7 +2,10 @@ package store
 
 import (
 	"context"
+	"io"
 	"log/slog"
+	"math/rand"
+	"net/http"
 	"os"
 	"strconv"
 	"strings"
@@ -72,6 +75,202 @@ func TestQueryNonASCIICaseAfterFlushAndSeal(t *testing.T) {
 		t.Fatalf("%d chunks still open after the seal", n)
 	}
 	check("sealed")
+}
+
+// readPages follows Next from the newest page to the oldest and returns every message.
+func readPages(t *testing.T, st *Store, q string, limit int) (msgs []string, pages int) {
+	t.Helper()
+	for end := int64(1 << 62); ; pages++ {
+		res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, end, query.Compile(q), limit)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(res.Lines) > limit {
+			t.Fatalf("%d lines in a page of %d", len(res.Lines), limit)
+		}
+		for _, l := range res.Lines {
+			if l.TS <= res.Next || l.TS > end {
+				t.Fatalf("line at %d in the page (%d, %d]", l.TS, res.Next, end)
+			}
+			msgs = append(msgs, l.Msg)
+		}
+		if res.Next == 0 {
+			if res.Truncated {
+				t.Fatalf("page ending at %d is truncated and has no next", end)
+			}
+			return msgs, pages + 1
+		}
+		if res.Next >= end {
+			t.Fatalf("next %d does not move back from %d", res.Next, end)
+		}
+		end = res.Next
+	}
+}
+
+// A search that hits MaxScanBytes before it finds anything must say where to go on.
+func TestScanLimitBeforeFirstMatchCanContinue(t *testing.T) {
+	st, err := Open(Config{Dir: t.TempDir(), TargetBytes: 1, FlushBytes: 1, MaxScanBytes: 1 << 10}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	push := func(i int64, line string) {
+		t.Helper()
+		if _, err := st.Ingest("prod", "n", strings.NewReader(body("ns/p/u/c", "f", i, i+1, line))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	push(0, "needle")
+	for i := int64(1); i <= 20; i++ {
+		push(i, strings.Repeat("hay ", 100))
+	}
+	// a regex cannot be decided by the bloom filter, so every chunk is read
+	res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, 1<<62, query.Compile("/needle/"), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Lines) != 0 || !res.Truncated || res.Next == 0 {
+		t.Fatalf("first page: lines=%d truncated=%v next=%d", len(res.Lines), res.Truncated, res.Next)
+	}
+	if got, pages := readPages(t, st, "/needle/", 10); len(got) != 1 || got[0] != "needle" || pages < 3 {
+		t.Fatalf("%q in %d pages", got, pages)
+	}
+}
+
+// Two streams have a line at the same instant and the scan limit falls between them.
+func TestScanLimitBetweenEqualTimestamps(t *testing.T) {
+	st, err := Open(Config{Dir: t.TempDir(), TargetBytes: 1, FlushBytes: 1, MaxScanBytes: 1}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for _, b := range []string{body("ns/a/u/c", "f", 0, 2, "a0", "a1"), body("ns/b/u/c", "f", 0, 1, "b0")} { // a0 and b0 tie
+		if _, err := st.Ingest("prod", "n", strings.NewReader(b)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, _ := readPages(t, st, "", 10)
+	if len(got) != 3 || got[0] != "a1" || got[1] == got[2] {
+		t.Fatalf("%q", got)
+	}
+}
+
+// Following Next returns every match once, newest first, wherever the scan limit falls and
+// however the streams overlap in time.
+func TestPagesAreCompleteUnderScanLimit(t *testing.T) {
+	for seed := int64(1); seed <= 2; seed++ {
+		rng := rand.New(rand.NewSource(seed))
+		st, err := Open(Config{Dir: t.TempDir(), TargetBytes: 1 << 10, FlushBytes: 300}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		const n = 300
+		var want []string
+		type buf struct {
+			lines []string
+			off   int64
+		}
+		bufs := make([]buf, 7)
+		push := func(k int) {
+			if b := &bufs[k]; len(b.lines) > 0 {
+				id := strconv.Itoa(k)
+				sec := `{"k":"ns/p` + id + `/u` + id + `/c","f":"f","o":[` + itoa(b.off) + `,` + itoa(b.off+int64(len(b.lines))) + `],"r":0}` + "\n" + strings.Join(b.lines, "\n") + "\n"
+				if _, err := st.Ingest("prod", "n", strings.NewReader(sec)); err != nil {
+					t.Fatal(err)
+				}
+				b.off += int64(len(b.lines))
+				b.lines = nil
+			}
+		}
+		for i := range n {
+			k := rng.Intn(len(bufs))
+			if k == 0 && rng.Intn(10) > 0 {
+				k = 1 // stream 0 is slow: its frames and chunks span many of the others
+			}
+			msg := "hay " + strconv.Itoa(i)
+			if rng.Intn(15) == 0 {
+				msg = "needle " + strconv.Itoa(i)
+				want = append(want, msg)
+			}
+			bufs[k].lines = append(bufs[k].lines, `{"t":`+itoa(1_700_000_000_000_000_000+int64(i))+`,"s":"o","m":"`+msg+`"}`)
+			if rng.Intn(12) == 0 {
+				push(k)
+			}
+		}
+		for k := range bufs {
+			push(k)
+		}
+		for i, j := 0, len(want)-1; i < j; i, j = i+1, j-1 {
+			want[i], want[j] = want[j], want[i]
+		}
+		for _, budget := range []int64{1, 2_000, 1 << 30} {
+			for _, limit := range []int{3, 1000} {
+				st.cfg.MaxScanBytes = budget
+				if got, _ := readPages(t, st, "/needle/", limit); strings.Join(got, ",") != strings.Join(want, ",") {
+					t.Fatalf("seed %d, scan limit %d, page %d: got %d matches, want %d\n%q\n%q", seed, budget, limit, len(got), len(want), got, want)
+				}
+			}
+		}
+		st.Close()
+	}
+}
+
+// A chunk whose download is cut short by the timeout is not searched, so the page ends
+// there. When the page starts there there is nothing to continue from.
+func TestTimeoutDuringFetchKeepsPosition(t *testing.T) {
+	fake := s3.NewFake()
+	slow := false
+	release := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if slow && r.Method == http.MethodGet {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		fake.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	defer close(release)
+	cl, err := s3.New(s3.Config{Endpoint: srv.URL, Bucket: "logs", AccessKey: "a", SecretKey: "s", PathStyle: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(Config{Dir: t.TempDir(), TargetBytes: 1, FlushBytes: 1, Object: cl, UploadAfter: time.Nanosecond}, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for i := int64(0); i < 3; i++ {
+		if _, err := st.Ingest("prod", "n", strings.NewReader(body("ns/p/u/c", "f", i, i+1, "line "+itoa(i)))); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 { // the two oldest lines exist only in the bucket
+			if err := st.Offload(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			if st.evictLocal(1) == 0 {
+				t.Fatal("nothing evicted")
+			}
+		}
+	}
+	slow = true
+	st.cfg.QueryTimeout = 300 * time.Millisecond
+	const ts1 = 1_700_000_001_000_000_000
+	res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, 1<<62, query.Compile(""), 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Lines) != 1 || res.Lines[0].Msg != "line 2" || !res.Truncated || res.Next != ts1 {
+		t.Fatalf("first page: %+v", res)
+	}
+	if res, err = st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, res.Next, query.Compile(""), 10); err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Lines) != 0 || !res.Truncated || res.Next != 0 {
+		t.Fatalf("stuck page: %+v", res)
+	}
 }
 
 func TestIngestDedupQueryRecover(t *testing.T) {
