@@ -4,8 +4,8 @@
 // term's tokens is present, so a negative answer is never wrong.
 //
 // Add folds ASCII case only, while query.Filter matches on Unicode-lowercased text, so
-// a stored line may spell a rune of the term with other bytes. MayContain skips the
-// trigrams where that can happen and checks the rest.
+// a stored line may spell a rune of the term with other bytes. MayContain tries every
+// such spelling.
 package bloom
 
 import (
@@ -89,17 +89,25 @@ func (f *Filter) Add(msg []byte) {
 	}
 }
 
-// ambiguous reports whether a stored line may spell r, a rune of a lowercased term, with
-// other non-ASCII bytes: r has a case variant, or it is U+FFFD, which bytes.ToLower
-// writes for every invalid byte.
-func ambiguous(r rune) bool {
-	return r == utf8.RuneError || r >= utf8.RuneSelf && unicode.SimpleFold(r) != r
+// spellings appends to dst the runes a stored line may have where its lowercased text has
+// r. ASCII capitals are left out because Add folds them. U+0130 lowercases to i but is not
+// in its SimpleFold orbit; every other rune that lowercases to r is in the orbit of r.
+func spellings(dst []rune, r rune) []rune {
+	dst = append(dst, r)
+	for x := unicode.SimpleFold(r); x != r; x = unicode.SimpleFold(x) {
+		if x >= utf8.RuneSelf && unicode.ToLower(x) == r {
+			dst = append(dst, x)
+		}
+	}
+	if r == 'i' {
+		dst = append(dst, '\u0130')
+	}
+	return dst
 }
 
-// hasSpelling reports whether the trigrams of got+rest are present in one of the
-// spellings a stored line may use. U+0130 and U+212A are the only non-ASCII runes that
-// lowercase to ASCII, to i and k.
-func (f *Filter) hasSpelling(got, rest []byte) bool {
+// hasSpelling reports whether got followed by some spelling of rest has all its trigrams
+// in the filter. It is true when that is shorter than three bytes.
+func (f *Filter) hasSpelling(got []byte, rest []rune) bool {
 	if len(rest) == 0 {
 		for i := 2; i < len(got); i++ {
 			if !f.has(got[i-2], got[i-1], got[i]) {
@@ -108,46 +116,46 @@ func (f *Filter) hasSpelling(got, rest []byte) bool {
 		}
 		return true
 	}
-	if f.hasSpelling(append(got, rest[0]), rest[1:]) {
-		return true
-	}
-	switch rest[0] {
-	case 'i':
-		return f.hasSpelling(append(got, "\u0130"...), rest[1:])
-	case 'k':
-		return f.hasSpelling(append(got, "\u212a"...), rest[1:])
+	var buf [4]rune
+	for _, x := range spellings(buf[:0], rest[0]) {
+		if f.hasSpelling(utf8.AppendRune(got, x), rest[1:]) {
+			return true
+		}
 	}
 	return false
 }
 
 // MayContain reports whether term, lowercased as query.Compile does, could occur in the
-// lowercased text of an added line. Only trigrams of token characters that touch no
-// ambiguous rune are checked; a term without any always returns true (cannot be decided).
+// lowercased text of an added line. It checks every window of three runes of a token, and
+// a shorter token as a whole. U+FFFD ends a token, because bytes.ToLower writes it for
+// every invalid byte. A term with no token of three bytes always returns true (cannot be
+// decided).
 func (f *Filter) MayContain(term string) bool {
-	var tri [3]byte
-	var buf [9]byte // three runes of three bytes
-	run := 0
-	for i := 0; i < len(term); {
-		r, n := utf8.DecodeRuneInString(term[i:])
-		if ambiguous(r) {
-			run = 0
-			i += n
-			continue
+	var win [3]rune
+	var buf [3 * utf8.UTFMax]byte
+	n := 0 // runes in win
+	for _, r := range term {
+		if r < utf8.RuneSelf {
+			r = rune(lower(byte(r)))
 		}
-		for end := i + n; i < end; i++ {
-			c := lower(term[i])
-			if !isTok(c) {
-				run = 0
-				continue
-			}
-			tri[0], tri[1], tri[2] = tri[1], tri[2], c
-			run++
-			if run >= 3 && !f.hasSpelling(buf[:0], tri[:]) {
+		if r == utf8.RuneError || r < utf8.RuneSelf && !isTok(byte(r)) {
+			if n < 3 && !f.hasSpelling(buf[:0], win[:n]) {
 				return false
 			}
+			n = 0
+			continue
+		}
+		if n == 3 {
+			copy(win[:], win[1:])
+			n--
+		}
+		win[n] = r
+		n++
+		if n == 3 && !f.hasSpelling(buf[:0], win[:]) {
+			return false
 		}
 	}
-	return true
+	return n == 3 || f.hasSpelling(buf[:0], win[:n])
 }
 
 // Marshal encodes the bit set (base64 of little-endian words).
