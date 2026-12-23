@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: search skipped chunks whose only matching lines spell the term in another
+  non-ASCII case (`über` for `Über`, `istanbul` for `İstanbul`). The bloom filter check
+  now leaves out the trigrams it cannot decide; chunks already on disk are covered.
+
 ## 1.1.8 — 2026-12-18
 
 - Security: images are built with Go 1.26.12, which fixes five standard-library CVEs

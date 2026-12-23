@@ -25,7 +25,7 @@ func body(key, file string, s, e int64, lines ...string) string {
 }
 func itoa(n int64) string { return strconv.FormatInt(n, 10) }
 
-func TestQueryNonASCIICaseAfterSeal(t *testing.T) {
+func TestQueryNonASCIICaseAfterFlushAndSeal(t *testing.T) {
 	dir := t.TempDir()
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil))
 	st, err := Open(Config{Dir: dir, TargetBytes: 1 << 20}, log)
@@ -34,28 +34,44 @@ func TestQueryNonASCIICaseAfterSeal(t *testing.T) {
 	}
 	defer st.Close()
 	key := "payments/api-1/uid-1/app"
-	if _, err := st.Ingest("prod", "node-a", strings.NewReader(body(key, "f1", 0, 100, "Über CAFÉ", "plain line"))); err != nil {
+	if _, err := st.Ingest("prod", "node-a", strings.NewReader(body(key, "f1", 0, 100, "Über CAFÉ", "İstanbul siparişi alındı", "İptal edildi", "300 \u212aelvin"))); err != nil {
 		t.Fatal(err)
 	}
-	check := func(term string, want int) {
-		res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, 1<<62, query.Compile(term), 10)
+	run := func(q string) Result {
+		t.Helper()
+		res, err := st.Query(context.Background(), index.Selector{Cluster: "prod"}, 0, 1<<62, query.Compile(q), 10)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(res.Lines) != want {
-			t.Fatalf("query %q: lines=%d skipped=%d chunks=%d %+v", term, len(res.Lines), res.Skipped, res.Chunks, res.Lines)
+		return res
+	}
+	// both the flushed open chunk and the sealed one are read through their bloom filter
+	check := func(state string) {
+		t.Helper()
+		for _, q := range []string{"über", "café", "istanbul", "İstanbul", "iptal", "kelvin"} {
+			if res := run(q); len(res.Lines) != 1 || res.Chunks != 1 || res.Skipped != 0 {
+				t.Errorf("%s, %q: lines=%d chunks=%d skipped=%d", state, q, len(res.Lines), res.Chunks, res.Skipped)
+			}
+		}
+		for _, q := range []string{"überall", "连接超时", "disk"} {
+			if res := run(q); len(res.Lines) != 0 || res.Chunks != 0 || res.Skipped != 1 {
+				t.Errorf("%s, %q: lines=%d chunks=%d skipped=%d", state, q, len(res.Lines), res.Chunks, res.Skipped)
+			}
 		}
 	}
-	check("über", 1)
 	st.mu.Lock()
 	st.flushAll()
+	st.mu.Unlock()
+	check("flushed")
+	st.mu.Lock()
 	for _, oc := range st.open {
 		st.seal(oc)
 	}
 	st.mu.Unlock()
-	check("über", 1)
-	check("café", 1)
-	check("überall", 0)
+	if n := st.OpenChunks(); n != 0 {
+		t.Fatalf("%d chunks still open after the seal", n)
+	}
+	check("sealed")
 }
 
 func TestIngestDedupQueryRecover(t *testing.T) {

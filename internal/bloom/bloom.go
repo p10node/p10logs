@@ -3,14 +3,16 @@
 // if `term` occurs as a substring of any token in the chunk, every trigram of the
 // term's tokens is present, so a negative answer is never wrong.
 //
-// The filter folds ASCII case only. Terms that contain non-ASCII bytes are left
-// undecided, so chunks sealed with the ASCII-only filter stay sound; query.Filter
-// does the Unicode-aware match.
+// Add folds ASCII case only, while query.Filter matches on Unicode-lowercased text, so
+// a stored line may spell a rune of the term with other bytes. MayContain skips the
+// trigrams where that can happen and checks the rest.
 package bloom
 
 import (
 	"encoding/base64"
 	"errors"
+	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -87,34 +89,64 @@ func (f *Filter) Add(msg []byte) {
 	}
 }
 
-// MayContain reports whether term could occur as a substring of a token sequence.
-// Terms with no token of length >= 3 always return true (cannot be decided).
-// Terms with non-ASCII bytes also return true because the filter folds ASCII only.
-func (f *Filter) MayContain(term string) bool {
-	for i := 0; i < len(term); i++ {
-		if term[i] >= 0x80 {
-			return true
-		}
-	}
-	var a, b byte
-	run := 0
-	decided := false
-	for i := 0; i < len(term); i++ {
-		c := lower(term[i])
-		if !isTok(c) {
-			run = 0
-			continue
-		}
-		run++
-		if run >= 3 {
-			decided = true
-			if !f.has(a, b, c) {
+// ambiguous reports whether a stored line may spell r, a rune of a lowercased term, with
+// other non-ASCII bytes: r has a case variant, or it is U+FFFD, which bytes.ToLower
+// writes for every invalid byte.
+func ambiguous(r rune) bool {
+	return r == utf8.RuneError || r >= utf8.RuneSelf && unicode.SimpleFold(r) != r
+}
+
+// hasSpelling reports whether the trigrams of got+rest are present in one of the
+// spellings a stored line may use. U+0130 and U+212A are the only non-ASCII runes that
+// lowercase to ASCII, to i and k.
+func (f *Filter) hasSpelling(got, rest []byte) bool {
+	if len(rest) == 0 {
+		for i := 2; i < len(got); i++ {
+			if !f.has(got[i-2], got[i-1], got[i]) {
 				return false
 			}
 		}
-		a, b = b, c
+		return true
 	}
-	_ = decided
+	if f.hasSpelling(append(got, rest[0]), rest[1:]) {
+		return true
+	}
+	switch rest[0] {
+	case 'i':
+		return f.hasSpelling(append(got, "\u0130"...), rest[1:])
+	case 'k':
+		return f.hasSpelling(append(got, "\u212a"...), rest[1:])
+	}
+	return false
+}
+
+// MayContain reports whether term, lowercased as query.Compile does, could occur in the
+// lowercased text of an added line. Only trigrams of token characters that touch no
+// ambiguous rune are checked; a term without any always returns true (cannot be decided).
+func (f *Filter) MayContain(term string) bool {
+	var tri [3]byte
+	var buf [9]byte // three runes of three bytes
+	run := 0
+	for i := 0; i < len(term); {
+		r, n := utf8.DecodeRuneInString(term[i:])
+		if ambiguous(r) {
+			run = 0
+			i += n
+			continue
+		}
+		for end := i + n; i < end; i++ {
+			c := lower(term[i])
+			if !isTok(c) {
+				run = 0
+				continue
+			}
+			tri[0], tri[1], tri[2] = tri[1], tri[2], c
+			run++
+			if run >= 3 && !f.hasSpelling(buf[:0], tri[:]) {
+				return false
+			}
+		}
+	}
 	return true
 }
 
