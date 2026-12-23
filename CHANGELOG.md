@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.9 — 2026-12-24
 
 - Fixed: search skipped chunks whose only matching lines spell the term in another
   non-ASCII case (`über` for `Über`, `istanbul` for `İstanbul`). The bloom filter check
@@ -14,6 +14,8 @@
 - Fixed: the UI could lose or repeat the line at a page boundary, because it rounded the
   nanosecond position of the next page; and an older page still loading when the filter
   changed was added to the new results.
+- Fixed: data race at agent start: the heartbeat and `/status` could read the list of tailed
+  files while it was being created. Found by the unit tests under `-race`.
 
 ## 1.1.8 — 2026-12-18
 
