@@ -141,3 +141,49 @@ func TestRateLimitMarker(t *testing.T) {
 		t.Fatalf("offsets: %+v", secs[0].Off)
 	}
 }
+
+func TestRateLimitPersistsAcrossFlushes(t *testing.T) {
+	b := NewBatcher(BatcherConfig{LinesPerSec: 2}, 4)
+	rec(b, 0, "first")
+	rec(b, 10, "second")
+	b.flush(true, false)
+	_, ents := decode(t, take(t, b))
+	if len(ents) != 2 {
+		t.Fatalf("first batch entries: %+v", ents)
+	}
+
+	rec(b, 20, "third")
+	rec(b, 30, "fourth")
+	b.flush(true, false)
+	secs, ents := decode(t, take(t, b))
+	if b.Dropped.Load() != 2 {
+		t.Fatalf("dropped=%d want 2", b.Dropped.Load())
+	}
+	if len(ents) != 1 || ents[0].S != "e" || ents[0].M != "p10logs: dropped 2 lines (rate limit)" {
+		t.Fatalf("second batch entries: %+v", ents)
+	}
+	if len(secs) != 1 || secs[0].Off != [2]int64{20, 40} {
+		t.Fatalf("second batch sections: %+v", secs)
+	}
+}
+
+func TestRateLimitMarkerEmittedOnFlush(t *testing.T) {
+	b := NewBatcher(BatcherConfig{LinesPerSec: 2}, 4)
+	rec(b, 0, "first")
+	rec(b, 10, "second")
+	for i := 2; i < 10; i++ {
+		rec(b, int64(i*10), "burst")
+	}
+	b.flush(true, false)
+	secs, ents := decode(t, take(t, b))
+	if b.Dropped.Load() != 8 {
+		t.Fatalf("dropped=%d want 8", b.Dropped.Load())
+	}
+	if len(ents) != 3 || ents[0].M != "first" || ents[1].M != "second" ||
+		ents[2].S != "e" || ents[2].M != "p10logs: dropped 8 lines (rate limit)" || ents[2].T != 90 {
+		t.Fatalf("entries: %+v", ents)
+	}
+	if len(secs) != 1 || secs[0].Off != [2]int64{0, 100} {
+		t.Fatalf("sections: %+v", secs)
+	}
+}
