@@ -423,7 +423,7 @@ step), served from the hub binary, no external assets.
 - "Agents" page: one row per node with last-seen, lag, spool size, drops.
 - Main: virtualized log lines (only the visible rows plus a small margin are in the
   DOM, regardless of result size), stdout/stderr colouring, wrap toggle, JSON
-  pretty-print toggle, timestamps in local/UTC/relative.
+  pretty-print toggle, timestamps in local/UTC/relative, date shown or hidden.
 - Toolbar: time range presets, filter box (same grammar as `q`), follow toggle
   (switches to SSE; the client keeps the newest 20 000 lines), export, permalink (all
   state in the URL).

@@ -281,6 +281,8 @@ Agents re-read the token file on `401`, so rotating a token never needs a restar
   most 10 000 lines in memory and re-fetches older ones from the hub when you scroll up.
 - **Time range**: presets or absolute. Historic views page backwards from the newest
   line.
+- **Timestamps**: local time, UTC or relative. In local time and UTC every line starts with
+  its date; the **Date** button hides it, and the browser remembers the choice.
 - **Filter box**, same grammar as the API `q` parameter:
 
   | Syntax                       | Matches                                       |

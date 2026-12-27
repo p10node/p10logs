@@ -137,6 +137,7 @@ a{color:var(--accent)}
 .row:hover{background:var(--panel-2)}
 .wrap .row{white-space:pre-wrap;word-break:break-word}
 .row .ts{color:var(--fg-muted);flex:none;width:13.5ch;font-variant-numeric:tabular-nums}
+.dates .row .ts{width:24.5ch}
 .row .src{color:var(--pc,var(--fg-muted));flex:none;width:24ch;overflow:hidden;text-overflow:ellipsis}
 .row .msg{flex:1;min-width:0}
 .row.e .msg{color:var(--stderr)}
@@ -184,6 +185,8 @@ h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--fg-muted);text-tran
   .menubtn{display:inline-flex}
   .hubpill{display:none}
   .row .src{width:14ch}
+  .row .yr{display:none} /* a phone has room for MM-DD only */
+  .dates .row .ts{width:19.5ch}
 }
 </style>
 </head>
@@ -231,6 +234,7 @@ h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--fg-muted);text-tran
           <button class="btn" id="json" aria-pressed="true">JSON</button>
           <div class="seg" id="fontsz" role="group" aria-label="Log text size"><button id="fsdown" aria-label="Smaller log text">A−</button><button id="fsup" aria-label="Larger log text">A+</button></div>
           <div class="seg" id="tsmode"><button data-t="local" aria-pressed="true">Local</button><button data-t="utc" aria-pressed="false">UTC</button><button data-t="rel" aria-pressed="false">Rel</button></div>
+          <button class="btn" id="date" aria-pressed="true">Date</button>
           <a class="btn" id="export" href="#" download>Export</a>
           <button class="btn" id="link">Permalink</button>
         </div>
@@ -274,7 +278,7 @@ const FS=[11,12,13,14,15,16,18,20];let fontSz=13; // A−/A+ steps (px)
 const MAXBUF=10000;   // lines kept in memory while tailing; older ones are re-fetched from the hub on scroll-up
 const WIN=300;        // wrap mode: rows kept in the DOM; scroll up reveals more
 const PAGE=2000;      // lines per server page
-const S={sel:new Set(),range:'1h',follow:true,wrap:false,json:true,ts:'local',q:'',hl:[],lines:[],view:[],head:0,lastR:{},dropped:0,pending:0,gen:0,
+const S={sel:new Set(),range:'1h',follow:true,wrap:false,json:true,ts:'local',date:true,q:'',hl:[],lines:[],view:[],head:0,lastR:{},dropped:0,pending:0,gen:0,
   streams:{},   // sid -> {cluster,ns,pod,uid,ctr,color,live,key,labels}
   tree:[],es:null,next:0,stopped:false,loading:false, // stopped: the last page ended at the hub's search limit, not at PAGE lines
   collapsed:new Set(),autoCollapsed:new Set(),
@@ -421,10 +425,19 @@ function fmtTs(t){const d=new Date(t/1e6);
   if(S.ts==='rel'){const s=Math.max(0,(Date.now()-t/1e6)/1000);return s<60?s.toFixed(1)+'s ago':s<3600?Math.floor(s/60)+'m ago':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m ago'}
   if(S.ts==='utc')return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(),3)}`;
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(),3)}`}
+// calendar day in the zone the timestamps are shown in
+function fmtDay(d){return S.ts==='utc'?d.toISOString().slice(0,10):`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`}
 // a moment in the past, with its date unless it is today
 function fmtWhen(t){if(S.ts==='rel')return fmtTs(t);
-  const day=d=>S.ts==='utc'?d.toISOString().slice(0,10):`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`,d=day(new Date(t/1e6));
-  return (d===day(new Date())?'':d+' ')+fmtTs(t).slice(0,8)}
+  const d=fmtDay(new Date(t/1e6));return (d===fmtDay(new Date())?'':d+' ')+fmtTs(t).slice(0,8)}
+// Date button: the date in front of every line's time. A relative time has none.
+const showDate=()=>S.date&&S.ts!=='rel';
+function rowTs(t){if(!showDate())return fmtTs(t);const d=fmtDay(new Date(t/1e6));return `<span class="yr">${d.slice(0,-5)}</span>${d.slice(-5)} ${fmtTs(t)}`}
+function syncDate(){ // button and column width follow S.date and S.ts
+  const b=$('date'),rel=S.ts==='rel';b.disabled=rel;b.setAttribute('aria-pressed',S.date);
+  b.title=rel?'Relative times have no date: switch to Local or UTC':S.date?'Hide the date':'Show the date on every line';
+  $('view').classList.toggle('dates',showDate());
+}
 function level(m){const l=m.slice(0,200).toLowerCase();if(/panic|\berror\b|\berr\b|fatal|\[err\]|"level":"error"/.test(l))return' err';if(/\bwarn|\[wrn\]|"level":"warn"/.test(l))return' warn';if(/\bdebug\b|\[dbg\]|"level":"debug"/.test(l))return' dbg';return''}
 function isJson(l){if(l.j===undefined){l.j=null;if(l.m[0]==='{'&&l.m.indexOf('\n')<0){try{l.j=JSON.parse(l.m)}catch(e){}}}return !!l.j}
 function words(q){const out=[];const re=/"([^"]*)"|\/(?:\\\/|[^\/])+\/|(\S+)/g;let m;while((m=re.exec(q))){if(m[1])out.push(m[1].toLowerCase());else if(m[2]&&!m[2].startsWith('!')&&!m[2].startsWith('/')&&!/^[a-zA-Z_][\w.]*=/.test(m[2]))out.push(m[2].toLowerCase())}return out}
@@ -440,9 +453,9 @@ function srcOf(l){const s=S.streams[l.sid];if(!s)return '#'+l.sid;const suf=s.po
 function rowHtml(l,multi,hl){
   if(l._g===S.gen&&l._h!==undefined)return l._h;
   const s=S.streams[l.sid]||{color:'var(--fg-muted)',key:''};let h;
-  if(l.sys)h=`<div class="row ${l.restart?'restart':'sys'}" style="--pc:${s.color}"><span class="ts">${fmtTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">— ${esc(l.m)} —</span></div>`;
+  if(l.sys)h=`<div class="row ${l.restart?'restart':'sys'}" style="--pc:${s.color}"><span class="ts">${rowTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">— ${esc(l.m)} —</span></div>`;
   else{const cls='row'+(l.e?' e':'')+level(l.m)+(multi?' multi':'');
-    h=`<div class="${cls}" style="--pc:${s.color}"><span class="ts">${fmtTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">${renderMsg(l,hl)}</span></div>`}
+    h=`<div class="${cls}" style="--pc:${s.color}"><span class="ts">${rowTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">${renderMsg(l,hl)}</span></div>`}
   l._h=h;l._g=S.gen;return h;
 }
 function bump(){S.gen++;lastStart=-1;lastEnd=-1}
@@ -459,6 +472,8 @@ function setFont(px){
   lastStart=-1;lastEnd=-1;draw(true);
   if(bottom)scrollBottom();else if(!S.wrap)v.scrollTop=Math.round(top*ROWH);
 }
+// after a change of S.ts or S.date; in wrap mode a wider column can add lines, so stay at the bottom
+function redrawTs(){const bottom=atBottom();syncDate();bump();draw(true);if(bottom)scrollBottom();syncURL()}
 const fontStep=d=>setFont(FS[Math.min(FS.length-1,Math.max(0,FS.indexOf(fontSz)+d))]);
 function earlierPill(){
   const b=$('earlier'),mem=S.wrap?S.head:0,more=S.stopped&&S.next&&S.view.length>0;b.hidden=!((mem>0||more)&&S.sel.size);b.classList.toggle('more',!mem);
@@ -541,7 +556,7 @@ function scrollBottom(){const v=$('view');v.scrollTop=v.scrollHeight;S.pending=0
 function params(extra){const p=new URLSearchParams();for(const id of S.sel)p.append('sid',id);if(S.q)p.set('q',S.q);for(const k in extra)p.set(k,extra[k]);return p}
 // keep the address bar equal to the permalink, so copying the URL is enough
 function syncURL(){
-  const p=params({range:S.range});if(!S.follow)p.set('follow','false');if(S.wrap)p.set('wrap','1');if(!S.json)p.set('json','0');if(S.ts!=='local')p.set('ts',S.ts);
+  const p=params({range:S.range});if(!S.follow)p.set('follow','false');if(S.wrap)p.set('wrap','1');if(!S.json)p.set('json','0');if(S.ts!=='local')p.set('ts',S.ts);p.set('date',S.date?'1':'0');
   const u=location.pathname+'?'+p.toString()+(location.hash||'#logs');
   if(history.replaceState&&location.pathname+location.search+location.hash!==u)history.replaceState(null,'',u);
 }
@@ -653,7 +668,8 @@ $('kinds').addEventListener('click',e=>{const b=e.target.closest('button');if(!b
   if(!k)S.kinds.clear();else S.kinds.has(k)?S.kinds.delete(k):S.kinds.add(k);
   [...$('kinds').children].forEach(x=>x.setAttribute('aria-pressed',x.dataset.k?S.kinds.has(x.dataset.k):!S.kinds.size));buildTree()});
 $('range').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.range=b.dataset.r;[...$('range').children].forEach(x=>x.setAttribute('aria-pressed',x===b));reload()});
-$('tsmode').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.ts=b.dataset.t;[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x===b));bump();draw(true);syncURL()});
+$('tsmode').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.ts=b.dataset.t;[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x===b));redrawTs()});
+$('date').addEventListener('click',()=>{S.date=!S.date;PREF.set('date',S.date);redrawTs()});
 $('follow').addEventListener('click',e=>{S.follow=!S.follow;e.currentTarget.setAttribute('aria-pressed',S.follow);if(S.follow){scrollBottom();startTail()}else stopTail();status();syncURL()});
 $('wrap').addEventListener('click',e=>{S.wrap=!S.wrap;e.currentTarget.setAttribute('aria-pressed',S.wrap);$('view').classList.toggle('wrap',S.wrap);S.head=S.wrap?Math.max(0,S.view.length-WIN):0;bump();draw(true);if(S.follow)scrollBottom();syncURL()});
 $('json').addEventListener('click',e=>{S.json=!S.json;e.currentTarget.setAttribute('aria-pressed',S.json);bump();draw(true);syncURL()});
@@ -685,6 +701,7 @@ $('tab-logs').addEventListener('click',()=>showTab('logs'));$('tab-agents').addE
   if(u.get('wrap')==='1'){S.wrap=true;$('wrap').setAttribute('aria-pressed','true');$('view').classList.add('wrap')}
   if(u.get('json')==='0'){S.json=false;$('json').setAttribute('aria-pressed','false')}
   if(u.get('ts')&&['local','utc','rel'].includes(u.get('ts'))){S.ts=u.get('ts');[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x.dataset.t===S.ts))}
+  S.date=u.has('date')?u.get('date')==='1':PREF.get('date',true)!==false;syncDate(); // a permalink wins over this browser's choice
   try{const me=await api('/auth/me');$('user').textContent=me.user||'';
     if(me.mode==='oidc')$('user').innerHTML=`${esc(me.user)} · <a href="/auth/logout">logout</a>`;
     else if(me.mode==='basic')$('user').innerHTML=`${esc(me.user)}${me.local?' · <a href="/auth/password">password</a>':''} · <a href="/auth/logout">logout</a>`}catch(e){}

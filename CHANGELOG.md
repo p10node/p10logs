@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.10 — 2026-12-27
+
+- UI: every line shows its date in front of the time, in local time and UTC. Lines showed
+  the time only, so a 7-day view or a screenshot did not say which day a line was from.
+  The new **Date** button next to Local/UTC/Rel hides it; the browser remembers the choice
+  and a permalink carries it. Narrow screens show month and day without the year.
+
 ## 1.1.9 — 2026-12-24
 
 - Fixed: search skipped chunks whose only matching lines spell the term in another
