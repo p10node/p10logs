@@ -162,13 +162,17 @@ func (b *Batcher) Record(r tail.Record) {
 			fr.dropped++
 			fr.dropAt = r.Time.UnixNano()
 			b.Dropped.Add(1)
+			if s.pend != nil {
+				b.add(s, *s.pend, s.pendEnd)
+				s.pend = nil
+			}
 			s.end = r.EndOff
 			b.mu.Unlock()
 			return
 		}
 		fr.tokens--
 		if fr.dropped > 0 {
-			b.add(s, entry{t: r.Time.UnixNano(), stderr: true, msg: []byte("p10logs: dropped " + itoa(fr.dropped) + " lines (rate limit)")}, r.EndOff)
+			b.add(s, entry{t: r.Time.UnixNano(), stderr: true, msg: []byte("p10logs: dropped " + itoa(fr.dropped) + " lines (rate limit)")}, s.end)
 			fr.dropped = 0
 		}
 	}
@@ -238,15 +242,11 @@ func (b *Batcher) flush(withPending, final bool) {
 			}
 		}
 	}
-	// A flush can land while a burst is being dropped; emit the inline marker here
-	// unless a multiline group is still pending and its offsets would be reordered.
+	// A flush can land while a burst is being dropped; emit the inline marker here.
 	for _, k := range b.order {
 		s := b.secs[k]
 		fr := b.rates[k]
 		if fr == nil || fr.dropped == 0 {
-			continue
-		}
-		if s.pend != nil && !s.ended {
 			continue
 		}
 		b.add(s, entry{t: fr.dropAt, stderr: true, msg: []byte("p10logs: dropped " + itoa(fr.dropped) + " lines (rate limit)")}, s.end)

@@ -187,3 +187,33 @@ func TestRateLimitMarkerEmittedOnFlush(t *testing.T) {
 		t.Fatalf("sections: %+v", secs)
 	}
 }
+
+func TestMultilineRateLimitOffsets(t *testing.T) {
+	for _, flushDuringDrop := range []bool{false, true} {
+		b := NewBatcher(BatcherConfig{Multiline: true, StartPattern: "^S", LinesPerSec: 2, MultiTimeout: time.Hour}, 4)
+		rec(b, 0, "S F")
+		rec(b, 10, "S G")
+		for i := 2; i < 10; i++ {
+			rec(b, int64(i*10), "dropped")
+		}
+		if flushDuringDrop {
+			b.flush(true, false)
+		}
+		// Refill without depending on wall-clock scheduling.
+		b.rates["f"].last = time.Now().Add(-time.Second)
+		rec(b, 100, " at x")
+		if !flushDuringDrop {
+			b.flush(true, false)
+		}
+		secs, ents := decode(t, take(t, b))
+		if len(secs) != 1 || secs[0].Off != [2]int64{0, 100} || len(ents) != 3 ||
+			ents[0].M != "S F" || ents[1].M != "S G" || ents[2].M != "p10logs: dropped 8 lines (rate limit)" {
+			t.Fatalf("flushDuringDrop=%v: secs=%+v ents=%+v", flushDuringDrop, secs, ents)
+		}
+		b.flush(true, true)
+		secs, ents = decode(t, take(t, b))
+		if len(secs) != 1 || secs[0].Off != [2]int64{100, 110} || len(ents) != 1 || ents[0].M != " at x" {
+			t.Fatalf("resumed group: secs=%+v ents=%+v", secs, ents)
+		}
+	}
+}
