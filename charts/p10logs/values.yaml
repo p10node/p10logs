@@ -230,7 +230,7 @@ hub:
 
   query:
     maxConcurrent: 8
-    maxScanBytes: 2147483648    # 2 GiB per query, hard stop
+    maxScanBytes: 2147483648    # 2 GiB per page of a query; the next page continues from there
     timeout: 60s
     tail:
       maxClients: 200

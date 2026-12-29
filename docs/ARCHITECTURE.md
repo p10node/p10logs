@@ -266,9 +266,13 @@ footer  = { v, cluster, key, restart, labels, wseq, last cursor, min_ts, max_ts,
   rebuilt from frames on recovery), so it is sound for the grammar's substring
   semantics: if `error` occurs anywhere inside a token, every trigram of `error` is in
   the filter. A query skips a chunk when any positive word/phrase term has a trigram
-  the filter lacks. Terms shorter than 3 token characters and regexes cannot be
-  decided and fall back to a scan. Cost: 64 KiB per chunk (~1.5 % of a 4 MiB chunk),
-  ~1 % false positives at 50 k distinct trigrams.
+  the filter lacks. Terms with no token of 3 bytes and regexes cannot be decided and
+  fall back to a scan. The filter folds ASCII case only, while a line matches on its
+  Unicode-lowercased text, so the query side tries every spelling the stored line may
+  have: for each window of 3 characters, each one as itself or as any character that
+  lowercases to it (`Ỗ` for `ỗ`, `İ` for `i`, the Kelvin sign for `k`). U+FFFD stands for
+  any invalid byte and is left out. Cost: 64 KiB per chunk (~1.5 % of a
+  4 MiB chunk), ~1 % false positives at 50 k distinct trigrams.
 - Readers validate CRCs frame by frame and truncate an `.open` chunk at the first bad
   frame; stream identity and cursors are inside every frame, so the index is always
   re-derivable (`--rebuild-index`).
@@ -314,15 +318,23 @@ GET /api/v1/query?cluster=prod-eu&namespace=payments&pod=api-*&container=app
 2. Select chunks whose `[min_ts, max_ts]` intersects `[start, end]`.
 3. If `q` has positive literal terms, drop chunks whose trigram bloom says "absent"
    (reported as `skipped_chunks`).
-4. Open remaining chunks newest-first, use the frame table to seek, decompress frame,
-   apply filter (`term`, `!term`, `"phrase"`, `/regex/`, `key=value` for JSON lines),
-   emit until `limit`. Return an opaque `cursor` for the next page.
-5. Hard stops: `query.maxScanBytes` (uncompressed bytes decoded) and `query.timeout`.
-   The response tells the UI it was truncated so it can narrow the range.
+4. Read the frames of the remaining chunks newest-first **across streams** (a heap keyed
+   by each frame's `max_ts`; a chunk is opened when its newest frame comes up), apply the
+   filter (`term`, `!term`, `"phrase"`, `/regex/`, `key=value` for JSON lines), and stop
+   once `limit` lines are held and every remaining frame is older than them.
+5. Limits: `query.maxScanBytes` (uncompressed bytes decoded) and `query.timeout`. Because
+   frames are read in time order, a query that hits one knows the instant down to which it
+   has seen everything. It returns the lines newer than that instant, `truncated`, and the
+   instant as `next`, even when it found no line, so the search goes on from there.
+   A page always gets past its own `end` before `maxScanBytes` stops it (at most about one
+   frame per stream more), so following `next` always ends. The timeout has no such
+   exception: a page that times out earlier has `truncated` and no `next`.
+6. A page merged from several hubs ends at the latest `next` of the hubs that were
+   truncated; the other hubs' older lines come with the next page.
 
 Cost model: a query over one pod for the last hour typically touches 1–3 chunks; a
 cluster-wide `error` search over 24 h touches every chunk not excluded by bloom, which
-is why bloom filters exist and why `maxScanBytes` is a hard limit.
+is why bloom filters exist and why `maxScanBytes` ends the page.
 
 ### 3.6 Live tail
 
@@ -411,7 +423,7 @@ step), served from the hub binary, no external assets.
 - "Agents" page: one row per node with last-seen, lag, spool size, drops.
 - Main: virtualized log lines (only the visible rows plus a small margin are in the
   DOM, regardless of result size), stdout/stderr colouring, wrap toggle, JSON
-  pretty-print toggle, timestamps in local/UTC/relative.
+  pretty-print toggle, timestamps in local/UTC/relative, date shown or hidden.
 - Toolbar: time range presets, filter box (same grammar as `q`), follow toggle
   (switches to SSE; the client keeps the newest 20 000 lines), export, permalink (all
   state in the URL).

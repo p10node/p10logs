@@ -67,7 +67,9 @@ func (d *Discoverer) Run(ctx context.Context) {
 	if d.Interval == 0 {
 		d.Interval = 2 * time.Second
 	}
+	d.mu.Lock() // Active and Lag may already be running
 	d.tailers = map[string]*Tailer{}
+	d.mu.Unlock()
 	t := time.NewTicker(d.Interval)
 	defer t.Stop()
 	d.scan(ctx)

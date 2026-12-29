@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.1.10 — 2026-12-27
+
+- UI: every line shows its date in front of the time, in local time and UTC. Lines showed
+  the time only, so a 7-day view or a screenshot did not say which day a line was from.
+  The new **Date** button next to Local/UTC/Rel hides it; the browser remembers the choice
+  and a permalink carries it. Narrow screens show month and day without the year.
+
+## 1.1.9 — 2026-12-24
+
+- Fixed: search skipped chunks whose only matching lines spell the term in another
+  non-ASCII case (`über` for `Über`, `istanbul` for `İstanbul`). The bloom filter check
+  now tries every case spelling a stored line may have, so terms in any script still
+  skip the chunks that lack them; chunks already on disk are covered.
+- Fixed: a search that reached `query.maxScanBytes` or the timeout could not be continued
+  when it had found nothing yet, and otherwise silently left out matches between the
+  chunks it had read. Queries now read frames in time order across streams and `next` says
+  where the search stopped, also across federated hubs. The UI shows how far back it
+  searched and offers "Search older".
+- Fixed: the UI could lose or repeat the line at a page boundary, because it rounded the
+  nanosecond position of the next page; and an older page still loading when the filter
+  changed was added to the new results.
+- Fixed: data race at agent start: the heartbeat and `/status` could read the list of tailed
+  files while it was being created. Found by the unit tests under `-race`.
+
 ## 1.1.8 — 2026-12-18
 
 - Security: images are built with Go 1.26.12, which fixes five standard-library CVEs

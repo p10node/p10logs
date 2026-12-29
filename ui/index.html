@@ -72,6 +72,7 @@ a{color:var(--accent)}
 .node.wl.part .nm{color:var(--accent)}
 .node .kd{font-size:11.5px;color:var(--fg-faint);border:1px solid var(--line);border-radius:4px;padding:0 4px;letter-spacing:.04em;flex:none}
 .earlier{position:absolute;top:8px;left:50%;transform:translateX(-50%);background:var(--panel);color:var(--fg-muted);border:1px solid var(--line);border-radius:14px;padding:3px 10px;font-size:11.5px;z-index:2;cursor:pointer}
+.earlier.more{left:auto;right:16px;transform:none} /* with few lines nothing scrolls out from under it */
 .tree{overflow:auto;flex:1;padding:6px 0 12px;font-family:var(--mono);font-size:13px}
 .node{display:flex;align-items:center;gap:6px;padding:3px 8px;white-space:nowrap;cursor:pointer;color:var(--fg-muted);user-select:none}
 .node:hover{background:var(--panel-2)}
@@ -136,6 +137,7 @@ a{color:var(--accent)}
 .row:hover{background:var(--panel-2)}
 .wrap .row{white-space:pre-wrap;word-break:break-word}
 .row .ts{color:var(--fg-muted);flex:none;width:13.5ch;font-variant-numeric:tabular-nums}
+.dates .row .ts{width:24.5ch}
 .row .src{color:var(--pc,var(--fg-muted));flex:none;width:24ch;overflow:hidden;text-overflow:ellipsis}
 .row .msg{flex:1;min-width:0}
 .row.e .msg{color:var(--stderr)}
@@ -183,6 +185,8 @@ h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--fg-muted);text-tran
   .menubtn{display:inline-flex}
   .hubpill{display:none}
   .row .src{width:14ch}
+  .row .yr{display:none} /* a phone has room for MM-DD only */
+  .dates .row .ts{width:19.5ch}
 }
 </style>
 </head>
@@ -230,6 +234,7 @@ h2{font-size:13px;font-weight:600;margin:0 0 8px;color:var(--fg-muted);text-tran
           <button class="btn" id="json" aria-pressed="true">JSON</button>
           <div class="seg" id="fontsz" role="group" aria-label="Log text size"><button id="fsdown" aria-label="Smaller log text">A−</button><button id="fsup" aria-label="Larger log text">A+</button></div>
           <div class="seg" id="tsmode"><button data-t="local" aria-pressed="true">Local</button><button data-t="utc" aria-pressed="false">UTC</button><button data-t="rel" aria-pressed="false">Rel</button></div>
+          <button class="btn" id="date" aria-pressed="true">Date</button>
           <a class="btn" id="export" href="#" download>Export</a>
           <button class="btn" id="link">Permalink</button>
         </div>
@@ -273,9 +278,10 @@ const FS=[11,12,13,14,15,16,18,20];let fontSz=13; // A−/A+ steps (px)
 const MAXBUF=10000;   // lines kept in memory while tailing; older ones are re-fetched from the hub on scroll-up
 const WIN=300;        // wrap mode: rows kept in the DOM; scroll up reveals more
 const PAGE=2000;      // lines per server page
-const S={sel:new Set(),range:'1h',follow:true,wrap:false,json:true,ts:'local',q:'',hl:[],lines:[],view:[],head:0,lastR:{},dropped:0,pending:0,gen:0,
+const S={sel:new Set(),range:'1h',follow:true,wrap:false,json:true,ts:'local',date:true,q:'',hl:[],lines:[],view:[],head:0,lastR:{},dropped:0,pending:0,gen:0,
   streams:{},   // sid -> {cluster,ns,pod,uid,ctr,color,live,key,labels}
-  tree:[],es:null,next:0,loading:false,collapsed:new Set(),autoCollapsed:new Set(),
+  tree:[],es:null,next:0,stopped:false,loading:false, // stopped: the last page ended at the hub's search limit, not at PAGE lines
+  collapsed:new Set(),autoCollapsed:new Set(),
   find:'',kinds:new Set(),ns:'',liveOnly:false,crumbFold:null, // crumbFold: null = auto (fold when many), else user's choice
   pins:new Set(),pinnedOnly:false}; // pinned namespace names (any cluster), kept in this browser
 // Per-browser preferences. Storage can be missing or throw (private mode, blocked site data).
@@ -287,8 +293,15 @@ function saveFold(){const cap=s=>[...s].slice(-FOLD_MAX);PREF.set('collapsed',ca
 let lastStart=-1,lastEnd=-1;
 
 // ---------- API ----------
-async function api(path,opts){const r=await fetch(path,opts);if(r.status===401&&!location.pathname.startsWith('/auth')){ $('st-err').textContent='unauthorized'; }
-  if(!r.ok){let m=r.statusText;try{m=(await r.json()).error||m}catch(e){}throw new Error(m)}return r.json()}
+async function apiText(path,opts){const r=await fetch(path,opts);if(r.status===401&&!location.pathname.startsWith('/auth')){ $('st-err').textContent='unauthorized'; }
+  if(!r.ok){let m=r.statusText;try{m=(await r.json()).error||m}catch(e){}throw new Error(m)}return r.text()}
+async function api(path,opts){return JSON.parse(await apiText(path,opts))}
+// One page of lines, newest first. next is kept as text: nanoseconds do not fit in a JS
+// number, and rounding could skip the line it points at.
+async function queryPage(end){
+  const t=await apiText('/api/v1/query?'+params({start:'-'+S.range,end,limit:PAGE})),d=JSON.parse(t),m=/"next":(\d+)/.exec(t);
+  d.next=m?m[1]:0;return d;
+}
 
 async function loadStreams(){
   try{
@@ -412,6 +425,19 @@ function fmtTs(t){const d=new Date(t/1e6);
   if(S.ts==='rel'){const s=Math.max(0,(Date.now()-t/1e6)/1000);return s<60?s.toFixed(1)+'s ago':s<3600?Math.floor(s/60)+'m ago':Math.floor(s/3600)+'h '+Math.floor(s%3600/60)+'m ago'}
   if(S.ts==='utc')return `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}.${pad(d.getUTCMilliseconds(),3)}`;
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}.${pad(d.getMilliseconds(),3)}`}
+// calendar day in the zone the timestamps are shown in
+function fmtDay(d){return S.ts==='utc'?d.toISOString().slice(0,10):`${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`}
+// a moment in the past, with its date unless it is today
+function fmtWhen(t){if(S.ts==='rel')return fmtTs(t);
+  const d=fmtDay(new Date(t/1e6));return (d===fmtDay(new Date())?'':d+' ')+fmtTs(t).slice(0,8)}
+// Date button: the date in front of every line's time. A relative time has none.
+const showDate=()=>S.date&&S.ts!=='rel';
+function rowTs(t){if(!showDate())return fmtTs(t);const d=fmtDay(new Date(t/1e6));return `<span class="yr">${d.slice(0,-5)}</span>${d.slice(-5)} ${fmtTs(t)}`}
+function syncDate(){ // button and column width follow S.date and S.ts
+  const b=$('date'),rel=S.ts==='rel';b.disabled=rel;b.setAttribute('aria-pressed',S.date);
+  b.title=rel?'Relative times have no date: switch to Local or UTC':S.date?'Hide the date':'Show the date on every line';
+  $('view').classList.toggle('dates',showDate());
+}
 function level(m){const l=m.slice(0,200).toLowerCase();if(/panic|\berror\b|\berr\b|fatal|\[err\]|"level":"error"/.test(l))return' err';if(/\bwarn|\[wrn\]|"level":"warn"/.test(l))return' warn';if(/\bdebug\b|\[dbg\]|"level":"debug"/.test(l))return' dbg';return''}
 function isJson(l){if(l.j===undefined){l.j=null;if(l.m[0]==='{'&&l.m.indexOf('\n')<0){try{l.j=JSON.parse(l.m)}catch(e){}}}return !!l.j}
 function words(q){const out=[];const re=/"([^"]*)"|\/(?:\\\/|[^\/])+\/|(\S+)/g;let m;while((m=re.exec(q))){if(m[1])out.push(m[1].toLowerCase());else if(m[2]&&!m[2].startsWith('!')&&!m[2].startsWith('/')&&!/^[a-zA-Z_][\w.]*=/.test(m[2]))out.push(m[2].toLowerCase())}return out}
@@ -427,9 +453,9 @@ function srcOf(l){const s=S.streams[l.sid];if(!s)return '#'+l.sid;const suf=s.po
 function rowHtml(l,multi,hl){
   if(l._g===S.gen&&l._h!==undefined)return l._h;
   const s=S.streams[l.sid]||{color:'var(--fg-muted)',key:''};let h;
-  if(l.sys)h=`<div class="row ${l.restart?'restart':'sys'}" style="--pc:${s.color}"><span class="ts">${fmtTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">— ${esc(l.m)} —</span></div>`;
+  if(l.sys)h=`<div class="row ${l.restart?'restart':'sys'}" style="--pc:${s.color}"><span class="ts">${rowTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">— ${esc(l.m)} —</span></div>`;
   else{const cls='row'+(l.e?' e':'')+level(l.m)+(multi?' multi':'');
-    h=`<div class="${cls}" style="--pc:${s.color}"><span class="ts">${fmtTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">${renderMsg(l,hl)}</span></div>`}
+    h=`<div class="${cls}" style="--pc:${s.color}"><span class="ts">${rowTs(l.t)}</span><span class="src" title="${esc(s.key)}">${srcOf(l)}</span><span class="msg">${renderMsg(l,hl)}</span></div>`}
   l._h=h;l._g=S.gen;return h;
 }
 function bump(){S.gen++;lastStart=-1;lastEnd=-1}
@@ -446,8 +472,19 @@ function setFont(px){
   lastStart=-1;lastEnd=-1;draw(true);
   if(bottom)scrollBottom();else if(!S.wrap)v.scrollTop=Math.round(top*ROWH);
 }
+// after a change of S.ts or S.date; in wrap mode a wider column can add lines, so stay at the bottom
+function redrawTs(){const bottom=atBottom();syncDate();bump();draw(true);if(bottom)scrollBottom();syncURL()}
 const fontStep=d=>setFont(FS[Math.min(FS.length-1,Math.max(0,FS.indexOf(fontSz)+d))]);
-function earlierPill(){const b=$('earlier');const mem=S.wrap?S.head:0;b.hidden=!(mem>0&&S.sel.size);if(mem>0)b.textContent=`↑ ${mem.toLocaleString()} earlier lines · scroll up`}
+function earlierPill(){
+  const b=$('earlier'),mem=S.wrap?S.head:0,more=S.stopped&&S.next&&S.view.length>0;b.hidden=!((mem>0||more)&&S.sel.size);b.classList.toggle('more',!mem);
+  if(mem>0)b.textContent=`↑ ${mem.toLocaleString()} earlier lines · scroll up`;
+  else if(more)b.textContent=S.loading?'Searching…':`↑ Searched back to ${fmtWhen(S.next)} · search older`;
+}
+function scanStatus(d,first){
+  const n=d.lines.length;let more='';
+  if(d.truncated)more=S.stopped?(d.next?` · search limit, searched back to ${fmtWhen(d.next)}`:' · stopped: too much to search'):first?` · newest ${n.toLocaleString()}, scroll up for older`:'';
+  $('st-scan').textContent=`· ${d.chunks} chunk${d.chunks===1?'':'s'} · ${d.ms} ms${more}`;
+}
 // draw renders only what is visible: fixed-height virtual rows, or (wrap mode, variable
 // height) a window of the last WIN rows that grows upward on demand.
 function draw(force){
@@ -493,6 +530,11 @@ function fmtAge(ms){const s=Math.max(0,ms/1000);return s<60?Math.floor(s)+'s':s<
 // Empty result for a selection: say when the newest line was and offer the range that covers it.
 function showNoLines(){
   const e=$('empty');e.hidden=false;
+  if(S.stopped&&S.next){
+    e.innerHTML=`<div><b>No match yet</b>Searched back to ${esc(fmtWhen(S.next))} before reaching the search limit. <button class="btn" id="older" style="margin-left:8px">Search older</button></div>`;
+    $('older').onclick=e=>{e.currentTarget.disabled=true;e.currentTarget.textContent='Searching…';loadOlder()};return;
+  }
+  if(S.stopped){e.innerHTML='<div><b>Too much to search</b>The query timed out before it could finish any part of the range. Select fewer streams or add a word to the filter.</div>';return}
   const newest=Math.max(0,...[...S.sel].map(id=>(S.streams[id]||{}).last||0));
   if(!newest){e.innerHTML='<div><b>No lines yet</b>Nothing has been received for this selection.</div>';return}
   const age=Date.now()-newest/1e6;const fit=Object.entries(RANGE_MS).find(([k,ms])=>ms>age*1.05);
@@ -514,7 +556,7 @@ function scrollBottom(){const v=$('view');v.scrollTop=v.scrollHeight;S.pending=0
 function params(extra){const p=new URLSearchParams();for(const id of S.sel)p.append('sid',id);if(S.q)p.set('q',S.q);for(const k in extra)p.set(k,extra[k]);return p}
 // keep the address bar equal to the permalink, so copying the URL is enough
 function syncURL(){
-  const p=params({range:S.range});if(!S.follow)p.set('follow','false');if(S.wrap)p.set('wrap','1');if(!S.json)p.set('json','0');if(S.ts!=='local')p.set('ts',S.ts);
+  const p=params({range:S.range});if(!S.follow)p.set('follow','false');if(S.wrap)p.set('wrap','1');if(!S.json)p.set('json','0');if(S.ts!=='local')p.set('ts',S.ts);p.set('date',S.date?'1':'0');
   const u=location.pathname+'?'+p.toString()+(location.hash||'#logs');
   if(history.replaceState&&location.pathname+location.search+location.hash!==u)history.replaceState(null,'',u);
 }
@@ -522,36 +564,39 @@ function syncURL(){
 // ---------- load + live ----------
 let reloadSeq=0;
 async function reload(){
-  const seq=++reloadSeq;stopTail();S.lines=[];S.dropped=0;S.pending=0;S.hl=words(S.q);$('newpill').hidden=true;$('st-err').textContent='';syncURL();
+  const seq=++reloadSeq;stopTail();S.lines=[];S.stopped=false;S.dropped=0;S.pending=0;S.hl=words(S.q);$('newpill').hidden=true;$('st-err').textContent='';syncURL();
   $('empty').hidden=S.sel.size>0;if(!S.sel.size)$('empty').innerHTML='<div><b>Pick a container on the left</b>Tail one pod, or tick several to interleave them by timestamp.</div>';crumb();
   $('export').href='/api/v1/export?'+params({start:'-'+S.range,end:'now',format:'txt'});
   if(!S.sel.size){S.next=0;rebuildView();return}
   S.loading=true;
   try{
-    const d=await api('/api/v1/query?'+params({start:'-'+S.range,end:'now',limit:PAGE}));
+    const d=await queryPage('now');
     if(seq!==reloadSeq)return;
-    S.lines=d.lines.reverse();S.next=d.next;
-    $('st-scan').textContent=`· ${d.chunks} chunk${d.chunks===1?'':'s'} · ${d.ms} ms${d.truncated?' · newest '+d.lines.length.toLocaleString()+', scroll up for older':''}`;
+    S.lines=d.lines.reverse();S.next=d.next;S.stopped=d.truncated&&d.lines.length<PAGE;scanStatus(d,true);
     rebuildView();
     if(!S.lines.length)showNoLines();
     if(S.follow){requestAnimationFrame(scrollBottom);startTail()}
   }catch(e){$('st-err').textContent='query: '+e.message}
-  S.loading=false;
+  S.loading=false;earlierPill();
 }
 // older lines: first from memory (wrap window), then one page from the hub
 async function loadOlder(){
   if(showEarlier())return;
-  if(S.loading||!S.next||!S.sel.size)return;S.loading=true;
-  const v=$('view'),h0=v.scrollHeight,oldHead=S.head,oldLen=S.view.length;
+  if(S.loading||!S.next||!S.sel.size)return;S.loading=true;earlierPill();
+  const seq=reloadSeq,v=$('view');
   try{
-    const d=await api('/api/v1/query?'+params({start:'-'+S.range,end:S.next,limit:PAGE}));
+    const d=await queryPage(S.next);
+    if(seq!==reloadSeq)return; // the filter or the selection changed meanwhile
+    const h0=v.scrollHeight,oldHead=S.head,oldLen=S.view.length;
+    S.next=d.next;S.stopped=d.truncated&&d.lines.length<PAGE;scanStatus(d,false);
     if(d.lines.length){
-      S.lines=d.lines.reverse().concat(S.lines);S.next=d.next;rebuildView();
+      $('empty').hidden=true;
+      S.lines=d.lines.reverse().concat(S.lines);rebuildView();
       if(S.wrap){S.head=Math.min(S.view.length,oldHead+(S.view.length-oldLen));lastStart=-1;draw(true);showEarlier()}
       else v.scrollTop+=v.scrollHeight-h0;
-    }else S.next=0;
-  }catch(e){$('st-err').textContent='query: '+e.message}
-  S.loading=false;
+    }else if(!S.lines.length)showNoLines();
+  }catch(e){if(seq!==reloadSeq)return;$('st-err').textContent='query: '+e.message;if(!S.lines.length)showNoLines()}
+  S.loading=false;earlierPill();
 }
 function stopTail(){if(S.es){S.es.close();S.es=null}}
 function startTail(){
@@ -568,7 +613,7 @@ function startTail(){
       for(const l of batch){S.lines.push(l);pushView(l)}batch=[];
       if(added)$('empty').hidden=true;
       if(S.lines.length>MAXBUF){ // keep memory bounded; what we drop is one scroll-up away on the hub
-        S.lines.splice(0,S.lines.length-(MAXBUF*0.8|0));S.next=S.lines[0].t-1;rebuildView();
+        S.lines.splice(0,S.lines.length-(MAXBUF*0.8|0));S.next=S.lines[0].t-1;S.stopped=false;rebuildView();
       }else draw(false);
       status();
       if(wasBottom){trimWrap();scrollBottom()}else{S.pending+=added;$('newpill').textContent=`↓ ${S.pending.toLocaleString()} new lines`;$('newpill').hidden=false;bottomBtn()}
@@ -607,7 +652,7 @@ async function loadStatus(){
 // ---------- wiring ----------
 $('view').addEventListener('scroll',()=>{draw(false);bottomBtn();if($('view').scrollTop<ROWH*5)loadOlder()});
 $('tobottom').addEventListener('click',()=>scrollBottom());
-$('earlier').addEventListener('click',()=>{showEarlier()});
+$('earlier').addEventListener('click',()=>{loadOlder()});
 new ResizeObserver(()=>draw(true)).observe($('view'));
 let qT=0;$('q').addEventListener('input',e=>{S.q=e.target.value;clearTimeout(qT);qT=setTimeout(reload,300)});
 $('find').addEventListener('input',e=>{S.find=e.target.value.trim().toLowerCase();buildTree()});
@@ -623,7 +668,8 @@ $('kinds').addEventListener('click',e=>{const b=e.target.closest('button');if(!b
   if(!k)S.kinds.clear();else S.kinds.has(k)?S.kinds.delete(k):S.kinds.add(k);
   [...$('kinds').children].forEach(x=>x.setAttribute('aria-pressed',x.dataset.k?S.kinds.has(x.dataset.k):!S.kinds.size));buildTree()});
 $('range').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.range=b.dataset.r;[...$('range').children].forEach(x=>x.setAttribute('aria-pressed',x===b));reload()});
-$('tsmode').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.ts=b.dataset.t;[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x===b));bump();draw(true);syncURL()});
+$('tsmode').addEventListener('click',e=>{const b=e.target.closest('button');if(!b)return;S.ts=b.dataset.t;[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x===b));redrawTs()});
+$('date').addEventListener('click',()=>{S.date=!S.date;PREF.set('date',S.date);redrawTs()});
 $('follow').addEventListener('click',e=>{S.follow=!S.follow;e.currentTarget.setAttribute('aria-pressed',S.follow);if(S.follow){scrollBottom();startTail()}else stopTail();status();syncURL()});
 $('wrap').addEventListener('click',e=>{S.wrap=!S.wrap;e.currentTarget.setAttribute('aria-pressed',S.wrap);$('view').classList.toggle('wrap',S.wrap);S.head=S.wrap?Math.max(0,S.view.length-WIN):0;bump();draw(true);if(S.follow)scrollBottom();syncURL()});
 $('json').addEventListener('click',e=>{S.json=!S.json;e.currentTarget.setAttribute('aria-pressed',S.json);bump();draw(true);syncURL()});
@@ -655,6 +701,7 @@ $('tab-logs').addEventListener('click',()=>showTab('logs'));$('tab-agents').addE
   if(u.get('wrap')==='1'){S.wrap=true;$('wrap').setAttribute('aria-pressed','true');$('view').classList.add('wrap')}
   if(u.get('json')==='0'){S.json=false;$('json').setAttribute('aria-pressed','false')}
   if(u.get('ts')&&['local','utc','rel'].includes(u.get('ts'))){S.ts=u.get('ts');[...$('tsmode').children].forEach(x=>x.setAttribute('aria-pressed',x.dataset.t===S.ts))}
+  S.date=u.has('date')?u.get('date')==='1':PREF.get('date',true)!==false;syncDate(); // a permalink wins over this browser's choice
   try{const me=await api('/auth/me');$('user').textContent=me.user||'';
     if(me.mode==='oidc')$('user').innerHTML=`${esc(me.user)} · <a href="/auth/logout">logout</a>`;
     else if(me.mode==='basic')$('user').innerHTML=`${esc(me.user)}${me.local?' · <a href="/auth/password">password</a>':''} · <a href="/auth/logout">logout</a>`}catch(e){}

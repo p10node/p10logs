@@ -36,8 +36,14 @@ type hub struct {
 
 func newHub(t *testing.T, ac auth.Config, cfg Config) *hub {
 	t.Helper()
+	return newHubStore(t, ac, cfg, store.Config{})
+}
+
+func newHubStore(t *testing.T, ac auth.Config, cfg Config, sc store.Config) *hub {
+	t.Helper()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	st, err := store.Open(store.Config{Dir: t.TempDir()}, log)
+	sc.Dir = t.TempDir()
+	st, err := store.Open(sc, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -796,6 +802,49 @@ func TestFederation(t *testing.T) {
 }
 
 // ---- helpers ----
+
+// A page merged from several hubs ends where the first of them stopped, at its scan limit
+// or at the line limit, so following next returns every line once, in order.
+func TestFederationPaging(t *testing.T) {
+	for _, scan := range []int64{200, 1 << 30} {
+		a := newHubStore(t, openAuth, Config{}, store.Config{FlushBytes: 1, TargetBytes: 1, MaxScanBytes: scan})
+		b := newHub(t, openAuth, Config{Peers: federation.New([]federation.Peer{{Name: "a", URL: a.srv.URL, Token: "fedtok"}})})
+		var want []string
+		for i := int64(0); i < 24; i++ {
+			h, msg := a, strings.Repeat("hay ", 20)
+			if i%3 == 0 {
+				h = b
+			}
+			if i%2 == 0 {
+				msg = "needle " + strconv.FormatInt(i, 10)
+				want = append([]string{msg}, want...)
+			}
+			h.mustPush(t, "prod", batch("ns/p/u/app", "f", i, i+1, 0, nil, msg))
+		}
+		if scan == 200 { // a stops before it reads line 17; the page ends there, not at its oldest line
+			if res := b.query(t, "q=/needle/", nil); strings.Join(msgs(res.Lines), ",") != "needle 22,needle 20,needle 18" || !res.Truncated || res.Next != base+17e9 {
+				t.Fatalf("first page: %q truncated=%v next=%d", msgs(res.Lines), res.Truncated, res.Next)
+			}
+		}
+		for _, limit := range []string{"3", "500"} {
+			var got []string
+			for end, pages := endNS, 0; end != "0"; pages++ {
+				if pages > 100 {
+					t.Fatal("paging does not end")
+				}
+				var res apiResult
+				if c := b.getJSON(t, "/api/v1/query?start=0&q=/needle/&limit="+limit+"&end="+end, nil, &res); c != 200 {
+					t.Fatalf("query: %d", c)
+				}
+				got = append(got, msgs(res.Lines)...)
+				end = strconv.FormatInt(res.Next, 10)
+			}
+			if strings.Join(got, ",") != strings.Join(want, ",") {
+				t.Fatalf("scan limit %d, page %s:\n got %q\nwant %q", scan, limit, got, want)
+			}
+		}
+	}
+}
 
 func TestSelectorFromAndPeerQuery(t *testing.T) {
 	q := url.Values{"cluster": {"c"}, "namespace": {"n"}, "pod": {"p"}, "container": {"k"}, "uid": {"u"}, "since": {"1700000000"}, "label": {"app:api", "team=pay", "novalue", ":x"}}
