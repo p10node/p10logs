@@ -572,4 +572,4 @@ snapshots, or federation for isolation.
 
 ## License
 
-Copyright 2026 p10node. Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Copyright 2026-2027 p10node. Apache-2.0, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
